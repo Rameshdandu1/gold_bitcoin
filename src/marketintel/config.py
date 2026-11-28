@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     trading_enabled: bool = False
     alerts_enabled: bool = False
     paper_collection_enabled: bool = False
+    btc_five_minute_reports_enabled: bool = False
+    telegram_reports_enabled: bool = False
 
     delta_rest_url: str = "https://api.india.delta.exchange"
     delta_ws_url: str = "wss://public-socket.india.delta.exchange"
@@ -66,6 +68,28 @@ class Settings(BaseSettings):
     slack_channel_id: str = ""
     alert_max_attempts: int = Field(default=3, ge=1, le=10)
     alert_lease_seconds: int = Field(default=30, ge=5, le=300)
+    btc_report_grace_seconds: int = Field(default=5, ge=0, le=60)
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_chat_id: str = ""
+    telegram_report_max_attempts: int = Field(default=3, ge=1, le=10)
+    telegram_report_lease_seconds: int = Field(default=30, ge=5, le=300)
+    telegram_report_max_message_length: int = Field(default=3900, ge=256, le=4096)
+    btc_context_timeout_seconds: float = Field(default=10, ge=1, le=60)
+    btc_context_poll_seconds: int = Field(default=60, ge=15, le=3600)
+    binance_context_enabled: bool = False
+    binance_spot_rest_url: str = "https://data-api.binance.vision"
+    binance_futures_context_enabled: bool = False
+    binance_futures_rest_url: str = "https://fapi.binance.com"
+    coinbase_context_enabled: bool = False
+    coinbase_exchange_rest_url: str = "https://api.exchange.coinbase.com"
+    alternative_me_context_enabled: bool = False
+    alternative_me_url: str = "https://api.alternative.me"
+    marketaux_context_enabled: bool = False
+    marketaux_api_key: SecretStr = SecretStr("")
+    marketaux_url: str = "https://api.marketaux.com/v1"
+    fred_context_enabled: bool = False
+    fred_api_key: SecretStr = SecretStr("")
+    fred_url: str = "https://api.stlouisfed.org/fred"
     coinglass_enabled: bool = False
     coinglass_api_key: str = ""
     coinglass_base_url: str = "https://open-api-v4.coinglass.com"

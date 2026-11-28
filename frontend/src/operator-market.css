@@ -70,6 +70,7 @@
 .source-table{margin-top:12px;max-height:520px;overflow:auto}
 .source-table>div{display:grid;grid-template-columns:1.2fr .65fr 2fr 1fr;gap:10px;padding:10px 0;border-bottom:1px solid #26374e;align-items:start;font-size:11px}
 .source-table strong{color:#e2ecfa}.source-table span{color:#91a6c1;overflow-wrap:anywhere}
+.report-text{margin:1rem 0 0;padding:1rem;max-height:42rem;overflow:auto;white-space:pre-wrap;word-break:break-word;border:1px solid #26374e;border-radius:.6rem;background:rgba(5,10,18,.7);color:#e2ecfa;font: .85rem/1.55 ui-monospace,SFMono-Regular,Consolas,monospace}
 @media(max-width:1050px){.op-flow-grid{grid-template-columns:1fr}}
 @media(max-width:1050px){.daily-stats{grid-template-columns:repeat(3,minmax(0,1fr))}.health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.source-table>div{grid-template-columns:1fr 1fr}.operator-grid{grid-template-columns:1fr}}
 @media(max-width:820px){.op-price-grid,.op-two{grid-template-columns:1fr}.daily-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.page-toolbar{align-items:flex-start;flex-direction:column}.chart-caption{flex-direction:column}.health-grid{grid-template-columns:1fr}}

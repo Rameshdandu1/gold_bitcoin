@@ -156,6 +156,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
             "database_migration": {
                 "0006_phase6_evidence_integrity",
                 "0007_operator_observability",
+                "0008_btc_five_minute_reports",
             }.issubset(store.migration_ids()),
             "operator_authentication": (
                 not settings.operator_auth_enabled
@@ -183,6 +184,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                 not settings.alerts_enabled
                 or bool(settings.slack_bot_token.get_secret_value() and settings.slack_channel_id)
             ),
+            "telegram_report_configuration": (
+                not settings.telegram_reports_enabled
+                or bool(
+                    settings.btc_five_minute_reports_enabled
+                    and settings.telegram_bot_token.get_secret_value()
+                    and settings.telegram_chat_id
+                )
+            ),
             "worker_heartbeat": not settings.live_ingestion_enabled or worker_current,
             "required_market_sources": not settings.live_ingestion_enabled
             or required_market_sources,
@@ -204,6 +213,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                 "live_ingestion_enabled": settings.live_ingestion_enabled,
                 "ai_enabled": settings.ai_enabled,
                 "alerts_enabled": settings.alerts_enabled,
+                "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
+                "telegram_reports_enabled": settings.telegram_reports_enabled,
                 "queue": queue,
                 "budget": budget,
             },
@@ -217,6 +228,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
             "live_ingestion_enabled": settings.live_ingestion_enabled,
             "ai_enabled": settings.ai_enabled,
             "alerts_enabled": settings.alerts_enabled,
+            "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
+            "telegram_reports_enabled": settings.telegram_reports_enabled,
             "paper_collection_enabled": settings.paper_collection_enabled,
             "trading_enabled": False,
             "services": store.get_status(),
@@ -250,6 +263,35 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
             limit=limit,
             now=datetime.now(UTC),
         )
+
+    @app.get("/api/reports/btc/latest")
+    def latest_btc_report() -> dict:
+        report = store.latest_btc_report()
+        if report is None:
+            raise HTTPException(status_code=404, detail="No BTC five-minute report is available")
+        return report.model_dump(mode="json")
+
+    @app.get("/api/reports/btc/history")
+    def btc_report_history(limit: int = 100, offset: int = 0) -> list[dict]:
+        if not 1 <= limit <= 500 or offset < 0:
+            raise HTTPException(status_code=422, detail="limit/offset outside the bounded range")
+        return [
+            report.model_dump(mode="json")
+            for report in store.btc_report_history(limit=limit, offset=offset)
+        ]
+
+    @app.get("/api/reports/btc/{report_id}/delivery")
+    def btc_report_delivery(report_id: str) -> dict:
+        delivery = store.btc_report_delivery(report_id)
+        if delivery is None:
+            raise HTTPException(status_code=404, detail="BTC report delivery was not found")
+        return delivery
+
+    @app.get("/api/reports/btc/status")
+    def btc_report_status(limit: int = 100) -> dict:
+        if not 1 <= limit <= 500:
+            raise HTTPException(status_code=422, detail="limit outside the bounded range")
+        return store.btc_report_schedule_status(limit=limit)
 
     @app.get("/api/operator/settings")
     def safe_operator_settings() -> dict:

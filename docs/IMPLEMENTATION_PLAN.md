@@ -1,5 +1,26 @@
 # Implementation backlog (technical work order)
 
+## BTC five-minute reporting slice (2026-11-28)
+
+- [x] Immutable UTC five-minute reports with IST display, five-second grace, evidence/publication
+  cutoffs, schema/rule versions, exact previous-slot comparison and separate replay/revision modes.
+- [x] Atomic report plus ordered multipart delivery intent, concurrent/restart idempotency,
+  explicit missed-slot recovery and authenticated latest/history/delivery/status reads.
+- [x] Local RSI/EMA/MACD/ATR/Bollinger/RVOL/structure calculations, Delta five-minute and
+  500/5,000 execution windows, validated book reason and seven-section deterministic renderer.
+- [x] Default-off public REST context for Binance spot/USD-M, Coinbase and Alternative.me;
+  key/entitlement-gated Marketaux, FRED and existing CoinGlass journal integration.
+- [x] Independent default-off Telegram adapter with fake transport, section-boundary splitting,
+  receipts, 429 retry-after, ambiguous timeout state, operator UI and Windows commands.
+- [x] Offline seven-day simulated-clock accounting covers 2,016 unique expected/generated/missed
+  slots without reconstructing a phone-delivery flood.
+- [ ] Operationally verify Binance/Coinbase WebSocket continuity and REST gap repair, current
+  public endpoint access, CoinGlass/Marketaux/FRED entitlements, one authorized Telegram message,
+  destination Windows restart recovery and a real latency soak. These are not established by
+  fixtures and must not block Delta-only degraded reports.
+- [ ] Add entitled liquidation and US spot BTC ETF sources only after endpoint/plan verification;
+  DXY and FedWatch remain explicitly unavailable without timestamped licensed sources.
+
 ## 2026-11-24 operator observability completion
 
 Completed in `feature/live-market-intelligence-completion`:

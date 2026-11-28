@@ -1,5 +1,29 @@
 # DESIGN.md — Dual AI Market Intelligence Architecture
 
+## 2026-11-28 BTC five-minute publication architecture
+
+`BTCReportScheduler` is a separate observation path, not part of candidate admission or consensus.
+At each UTC-aligned close plus configurable grace it reads only evidence whose event/effective and
+receipt/availability clocks fit the immutable publication boundary. `BTCReportService` calculates
+closed-candle indicators and deterministic slow/medium/5m classifications, renders seven plain-text
+sections and commits the report, schedule state, delivery intent and delivery parts in one SQLite
+transaction. The partial unique index permits one `ORIGINAL_LIVE` report per BTC/cadence/close;
+append-only triggers reject report or context rewrites. Replay/backfill/revision identity is
+separate, and recovery records missed slots without sending reconstructed live messages.
+
+Optional context is collected continuously before publication by `BTCContextCollector`, never
+synchronously inside the publication boundary. Provider failures are isolated. The journal keeps
+source/venue/instrument/unit/window/effective/observed/received/freshness/coverage facts, so a slow
+daily reading can be carried without masquerading as a live tick. Delta remains authoritative for
+the first slice. Binance/Coinbase REST adapters warm and repair closed windows; WebSocket soak and
+destination provider verification remain operational gates.
+
+`TelegramReportWorker` leases one ordered part at a time. Confirmed transient failures retry with
+bounded backoff or Telegram `retry_after`; a timeout after dispatch becomes `RECEIPT_UNKNOWN` and
+is not blindly resent. Bot tokens are read only from settings and never returned by authenticated
+operator APIs. Slack candidate alerts remain independent. Migration
+`0008_btc_five_minute_reports` is additive and contains no execution or account table.
+
 **Status**: v0.6 implementation / Phase 6 offline contract corrections implemented; external validation follows. **Scope**: deterministic analysis plus opt-in dual-AI
 review and Slack alerts; all external paths are disabled by default and order execution is absent. **Deployment**: native Windows Server
 2022/2025 initially; Python worker/API run as Windows services after validation. Linux VM/docker

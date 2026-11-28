@@ -1,5 +1,27 @@
 # Dual AI Market Intelligence — Gold + Bitcoin
 
+## BTC five-minute assessment reports (2026-11-28)
+
+The application now has a separate, deterministic BTC observation publisher. It records one
+immutable original at each clock-aligned five-minute close, compares only with the immediately
+preceding slot, renders seven phone-readable sections, and commits the report plus multipart
+Telegram intent atomically. It operates with GPT and Claude off and does not create a candidate,
+confirm a trade, weaken risk gates, alter Gold behavior or add execution.
+
+Reports use persisted Delta closed candles, trades and point-in-time book replay. RSI, EMA,
+MACD histogram, ATR, Bollinger bands, RVOL, structure and exact 500/5,000 execution-window facts
+are local and versioned. Optional Binance spot/USD-M, Coinbase, CoinGlass, Alternative.me,
+Marketaux and FRED observations are independently gated and retain venue, instrument, unit,
+window, effective/observed/receipt times and coverage. Missing providers produce explicit
+unavailable evidence; the publication never waits on a paid or optional provider.
+
+Authenticated APIs expose latest/history/delivery/status, and the operator UI includes a BTC
+Reports view. Telegram is disabled by default, independent of Slack, splits only at section
+boundaries, persists message IDs, honors provider `retry_after`, and quarantines ambiguous
+timeouts as `RECEIPT_UNKNOWN`. No real message or provider request was made during offline
+implementation. See the [report contract and Windows runbook](docs/BTC_FIVE_MINUTE_REPORT.md) and
+the [verification record](docs/audits/btc-five-minute-report-verification.md).
+
 ## Operator observability and live-data reliability (2026-11-24)
 
 The authenticated `/api/market/overview` endpoint reads only locally persisted Delta evidence.

@@ -196,7 +196,36 @@ checks validate code paths, not the destination host.
 6. Freeze prospective selection/cost rules before collection. Synthetic/retrospective outcomes do
    not count as elapsed prospective evidence.
 
-## 7. Operational acceptance still required
+## 7. BTC five-minute report worker
+
+The report worker is a fifth, independent process. Keep Telegram and optional context sources off
+for the first restart rehearsal. It can publish authenticated dashboard/history observations while
+AI, Slack and paper collection remain off:
+
+```powershell
+$env:BTC_FIVE_MINUTE_REPORTS_ENABLED = "true"
+$env:TELEGRAM_REPORTS_ENABLED = "false"
+.\.venv\Scripts\python.exe -m marketintel.btc_reports --fixture-preview
+.\.venv\Scripts\python.exe -m marketintel.btc_reports
+```
+
+For Task Scheduler, use the same restricted service identity, repository working directory and
+`.env` protection as the API/market worker. The action is:
+
+```text
+Program: C:\MarketIntel\.venv\Scripts\python.exe
+Arguments: -m marketintel.btc_reports
+Start in: C:\MarketIntel
+```
+
+Stop the process during a five-minute interval, leave it stopped across at least two closes, then
+restart it. `/api/reports/btc/status` must show missed slots and only the current recovered live
+slot may have a delivery intent. Back up the database before enabling the new migration. An
+ambiguous Telegram response remains `RECEIPT_UNKNOWN`; reconcile the authorized chat before any
+manual retry. See [BTC_FIVE_MINUTE_REPORT.md](BTC_FIVE_MINUTE_REPORT.md) for exact variables and
+authenticated checks.
+
+## 8. Operational acceptance still required
 
 - Verify Delta symbols/units and perform an extended reconnect, gap, clock-drift and storage-rate
   soak; SQLite capacity is intentionally not claimed.
