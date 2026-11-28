@@ -13,12 +13,17 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StrictBool
 
 from marketintel.config import Settings
 from marketintel.detectors import describe_engines
 from marketintel.operator_market import operator_candles, operator_overview, operator_settings
 from marketintel.research_storage import PaperLedger, ResearchStore
 from marketintel.storage import Store
+
+
+class BTCAlertControlRequest(BaseModel):
+    enabled: StrictBool
 
 
 def _authorized(request: Request, settings: Settings) -> bool:
@@ -52,7 +57,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
         CORSMiddleware,
         allow_origins=list(allowed_origins),
         allow_credentials=True,
-        allow_methods=["GET", "OPTIONS"],
+        allow_methods=["GET", "PUT", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -263,6 +268,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
             limit=limit,
             now=datetime.now(UTC),
         )
+
+    @app.get("/api/reports/btc/alerts")
+    def btc_alert_control() -> dict:
+        return store.btc_alert_control()
+
+    @app.put("/api/reports/btc/alerts")
+    def set_btc_alert_control(control: BTCAlertControlRequest) -> dict:
+        return store.set_btc_alerts_enabled(control.enabled, now=datetime.now(UTC))
 
     @app.get("/api/reports/btc/latest")
     def latest_btc_report() -> dict:

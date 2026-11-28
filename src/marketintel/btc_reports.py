@@ -1066,6 +1066,8 @@ class TelegramReportWorker:
                 part, status="FAILED", now=current, error="configured destination changed"
             )
             return True
+        if not self.store.btc_part_can_send(part):
+            return False
         try:
             receipt = await self.transport.send(token=token, chat_id=chat, text=part["text"])
         except TelegramReceiptUnknown as exc:

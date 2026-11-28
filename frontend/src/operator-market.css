@@ -74,3 +74,7 @@
 @media(max-width:1050px){.op-flow-grid{grid-template-columns:1fr}}
 @media(max-width:1050px){.daily-stats{grid-template-columns:repeat(3,minmax(0,1fr))}.health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.source-table>div{grid-template-columns:1fr 1fr}.operator-grid{grid-template-columns:1fr}}
 @media(max-width:820px){.op-price-grid,.op-two{grid-template-columns:1fr}.daily-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.page-toolbar{align-items:flex-start;flex-direction:column}.chart-caption{flex-direction:column}.health-grid{grid-template-columns:1fr}}
+
+.btc-alert-control { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+.btc-alert-control [role="alert"] { flex-basis: 100%; }
+.btc-alert-control button { min-height: 44px; padding: .5rem 1rem; }

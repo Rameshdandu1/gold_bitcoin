@@ -24,6 +24,15 @@ not change the six engines, Gold processing, dual-review gates, Slack alerts or 
 Migration `0008_btc_five_minute_reports` adds the immutable reports and context journal, schedule
 status, durable delivery records and per-part acknowledgment state.
 
+## Start and stop BTC Telegram alerts
+
+On **BTC Reports**, select **Stop alerts** to suppress queued messages, retries and
+remaining multipart sections. A request already admitted to Telegram can still arrive.
+Five-minute observations continue to be recorded. The delivery preference is shared
+by the API and worker through SQLite and survives restarts. **Start alerts** permits
+delivery beginning with the next scheduled close. Suppressed reports stay in history.
+The worker still requires its Telegram settings, credentials and running scheduler.
+
 ## Local calculations
 
 The renderer calculates RSI(14), EMA(20/50), MACD(12,26,9) histogram, ATR(14),
