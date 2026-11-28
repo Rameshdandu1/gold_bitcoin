@@ -1,0 +1,161 @@
+# BTC five-minute assessment report
+
+This feature publishes a deterministic observation after each UTC five-minute close. It is not a
+candidate, AI confirmation, order instruction, calibrated forecast or profitability claim. It does
+not change the six engines, Gold processing, dual-review gates, Slack alerts or risk authorization.
+`TRADING_ENABLED=true` remains rejected.
+
+## Point-in-time contract
+
+- Scheduled closes are UTC-aligned at `:00`, `:05`, `:10`, and so on. The initial publication
+  grace is five seconds. Display time is fixed IST (`UTC+05:30`).
+- The market cutoff is the scheduled close. The publication cutoff is close plus grace. A candle
+  must be closed by the market cutoff and factually available by the publication cutoff. Trade and
+  book events are bounded by exchange/event time and local receipt time.
+- The report stores schema/rule versions, both cutoffs, generation time, the evidence digest and
+  source provenance. The report table is append-only. One `ORIGINAL_LIVE` row is allowed per BTC,
+  five-minute cadence and close. Replay, backfill and revision modes remain separately identified.
+- The report and every multipart delivery intent commit in one SQLite transaction. Restarted and
+  concurrent workers converge on the same original. An outage creates explicit `MISSED` schedule
+  rows; it does not send reconstructed reports as live.
+- The immediately preceding scheduled report is the comparison baseline. A first report and a
+  missing prior slot are different states. A late observation cannot rewrite an issued report.
+
+Migration `0008_btc_five_minute_reports` adds the immutable reports and context journal, schedule
+status, durable delivery records and per-part acknowledgment state.
+
+## Local calculations
+
+The renderer calculates RSI(14), EMA(20/50), MACD(12,26,9) histogram, ATR(14),
+Bollinger(20,2), 20-bar levels and RVOL(20). RVOL divides the current complete bar by the mean of
+the preceding 20 equal-length bars; the current bar is excluded from its denominator. Four-hour
+bars are complete UTC-aligned resamples of factually available one-hour bars. The mirrored slow
+rule requires EMA order plus confirmed HH/HL or LH/LL structure. Missing required data is
+`UNAVAILABLE`; mixed verified evidence is `NEUTRAL`.
+
+Delta execution flow shows the exact five-minute interval plus last-500 and last-5,000 execution
+windows and their actual elapsed seconds. Binance kline flow is:
+
+`net taker quote flow = 2 * taker-buy quote volume - total quote volume`
+
+It is a fixed-window value, not an unbounded CVD. The taker ratio uses inferred taker-buy divided
+by taker-sell quote volume and is unavailable when the sell denominator is zero. Long liquidation
+share is implemented as `long / (long + short)` when positive, but is not rendered without an
+entitled, timestamped liquidation feed.
+
+## Sources and enablement
+
+All optional sources are off by default and are independent. A failed poll records an unavailable
+source without stopping other sources or the scheduled Delta-based report.
+
+| Source | Implemented offline contract | Live verification in this change |
+|---|---|---|
+| Delta India | Persisted REST 5m/1h candles, raw trades, deterministic book replay, 500/5,000 windows, source reasons | Not called |
+| Binance spot | Public REST 5m warm-up/gap data and rolling 24h ticker; equal 5m/1h/24h flow coverage | Not called; WebSocket soak pending |
+| Binance USD-M | Public REST kline flow, OI, current funding estimate, settled funding and interval | Not called; WebSocket soak pending |
+| Coinbase Exchange | Public REST closed BTC-USD candles; USD remains distinct from USDT | Not called; heartbeat/WebSocket soak pending |
+| CoinGlass | Existing allow-listed, entitlement-aware basic OI/funding adapter persisted as report context | Credentials/plan not verified |
+| Alternative.me | Daily Fear & Greed with effective and receipt times | Not called |
+| Marketaux | Key-gated BTC news, stable story deduplication and failed-check state | Credentials/quota not verified |
+| FRED | Key-gated DGS2, DGS10, SP500 and NASDAQCOM effective-session observations | Credentials/quota not verified |
+| Telegram | Plain-text Bot API, section-boundary multipart messages, per-part receipts, 429 retry-after, uncertain timeout state | Fake transport only; no real message sent |
+
+No DXY or FedWatch value is inferred. CoinGlass liquidation/ETF capability remains unavailable
+unless an allowed endpoint and the configured plan are verified. REST OHLC repair never claims to
+restore tick flow or book history.
+
+## Windows PowerShell commands
+
+Install once in an isolated environment:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+Copy-Item .env.example .env
+```
+
+Offline labelled fixture preview (no network, no Telegram):
+
+```powershell
+.\.venv\Scripts\python.exe -m marketintel.btc_reports --fixture-preview
+```
+
+Preview a stored historical boundary without delivery:
+
+```powershell
+.\.venv\Scripts\python.exe -m marketintel.btc_reports --preview `
+  --scheduled-close 2026-11-28T10:00:00+00:00 --mode REPLAY
+```
+
+Start the clock-aligned worker after reviewing `.env`:
+
+```powershell
+# Reporting can run with AI_ENABLED=false and ALERTS_ENABLED=false.
+$env:BTC_FIVE_MINUTE_REPORTS_ENABLED = "true"
+$env:TELEGRAM_REPORTS_ENABLED = "false"  # dashboard/history only first
+.\.venv\Scripts\python.exe -m marketintel.btc_reports
+```
+
+Enable real Telegram only after a separately authorized destination check:
+
+```powershell
+$env:TELEGRAM_BOT_TOKEN = "<server-side secret>"
+$env:TELEGRAM_CHAT_ID = "<authorized destination>"
+$env:TELEGRAM_REPORTS_ENABLED = "true"
+.\.venv\Scripts\python.exe -m marketintel.btc_reports --once
+```
+
+The token is sent only in the Bot API URL and is never returned by operator APIs. Do not paste it
+into source control or command transcripts. A `RECEIPT_UNKNOWN` part is not blindly retried because
+the remote send may have succeeded before the response was durably recorded.
+
+Authenticated checks:
+
+```powershell
+$pair = "${env:OPERATOR_USERNAME}:${env:OPERATOR_PASSWORD}"
+$auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pair))
+$headers = @{ Authorization = "Basic $auth" }
+Invoke-RestMethod http://127.0.0.1:8000/api/reports/btc/latest -Headers $headers
+Invoke-RestMethod "http://127.0.0.1:8000/api/reports/btc/history?limit=20" -Headers $headers
+Invoke-RestMethod http://127.0.0.1:8000/api/reports/btc/status -Headers $headers
+```
+
+After a restart, inspect `slots.MISSED`, queue depth and any `RECEIPT_UNKNOWN` part before taking
+manual action. Do not reset an uncertain receipt to pending without checking the destination.
+
+## Labelled fixture-rendered sample
+
+The exact `--fixture-preview` output begins as follows; every number comes from
+`OFFLINE_FIXTURE_NOT_LIVE`, not a live exchange:
+
+```text
+1. ASSESSMENT
+2026-11-28 15:30:00 IST | no prior -> NEUTRAL | WAIT. last verified bias change unavailable.
+4-24h=NEUTRAL; 1-4h=NEUTRAL; quality=INCOMPLETE; agreement=Timeframe rules do not align;
+no directional posture is published.
+
+2. LATEST DATA
+Delta India BTCUSD close=60959.00 USD/BTC; returns 1h/4h/24h=0.059/0.237/1.438%;
+RSI(14)=100.00; EMA20=60930.50; EMA50=60885.50; MACD histogram=0.0000;
+ATR(14)=7.00; 4h ATR(14)=16.00; RVOL=1.001. Delta flow and validated book unavailable.
+
+3. CHANGES VS PRIOR
+No prior scheduled report is available.
+
+4. INTERPRETATION
+Timeframe rules do not align; no directional posture is published. No candidate confirmation,
+probability or execution instruction is implied.
+
+5. KEY LEVELS
+Session open=60599.00; high=60961.00; low=60597.00; previous close=60599.00;
+20-bar swing=60897.00..60961.00.
+
+6. INSTITUTIONAL / MACRO / NEWS
+No entitled macro/news observations are available at this boundary.
+
+7. CONCLUSION / POSTURE
+WAIT - deterministic, uncalibrated research observation only. Automatic trading is absent.
+```
+
+The command prints the complete message, including every explicit unavailable-source reason.
+Synthetic fixtures do not demonstrate live delivery, latency, forecast accuracy or profitability.

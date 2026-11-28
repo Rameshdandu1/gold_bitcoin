@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from marketintel.api import create_app
 from marketintel.config import Settings
@@ -211,6 +212,9 @@ def test_operator_settings_endpoint_is_safe_and_slack_is_optional(tmp_path):
         update={
             "openai_api_key": "must-not-leak",
             "anthropic_api_key": "must-not-leak",
+            "telegram_bot_token": SecretStr("must-not-leak"),
+            "marketaux_api_key": SecretStr("must-not-leak"),
+            "fred_api_key": SecretStr("must-not-leak"),
             "openai_model": "gpt-fixture",
             "anthropic_model": "claude-fixture",
             "alerts_enabled": False,

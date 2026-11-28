@@ -53,3 +53,15 @@ zero. Dataset mode, hashes and counts come from the selected immutable experimen
 records and raw provider payloads are not returned.
 `NOT_STARTED`, `EXPLORATORY` and insufficient-evidence labels are evidence states, not zero return
 or a failed-strategy result. It returns counts and classifications, not secrets or dataset rows.
+# BTC five-minute report reads
+
+All routes below use the existing single-operator authentication middleware:
+
+- `GET /api/reports/btc/latest` returns the latest immutable report or `404`.
+- `GET /api/reports/btc/history?limit=100&offset=0` returns bounded newest-first history.
+- `GET /api/reports/btc/{report_id}/delivery` returns destination-safe delivery and per-part
+  acknowledgment state. It never returns a bot token.
+- `GET /api/reports/btc/status?limit=100` returns generated/degraded/missed slot counts, delivery
+  counts, queue depth, latest generation lag and acknowledged latency when available.
+
+Reports are observations, not candidates, trade confirmations or orders.

@@ -179,6 +179,14 @@ def operator_overview(store: Store, settings: Settings, *, now: datetime) -> dic
             "anthropic_configured": bool(settings.anthropic_api_key and settings.anthropic_model),
             "coinglass_enabled": settings.coinglass_enabled,
             "coinglass_configured": bool(settings.coinglass_api_key),
+            "binance_context_enabled": settings.binance_context_enabled,
+            "binance_futures_context_enabled": settings.binance_futures_context_enabled,
+            "coinbase_context_enabled": settings.coinbase_context_enabled,
+            "alternative_me_context_enabled": settings.alternative_me_context_enabled,
+            "marketaux_context_enabled": settings.marketaux_context_enabled,
+            "marketaux_configured": bool(settings.marketaux_api_key.get_secret_value()),
+            "fred_context_enabled": settings.fred_context_enabled,
+            "fred_configured": bool(settings.fred_api_key.get_secret_value()),
             "slack_configured": bool(
                 settings.slack_bot_token.get_secret_value() and settings.slack_channel_id
             ),
@@ -218,7 +226,10 @@ def operator_candles(
     else:
         series = resample_closed_candles(base, target_resolution=resolution, through=now)
     series = series[-limit:]
-    day_start = datetime.combine(now.astimezone(UTC).date(), datetime.min.time(), tzinfo=UTC)
+    # Daily statistics describe the latest factual session in the returned series.  Using
+    # the wall-clock date would erase replay/fixture values after midnight or an outage.
+    session_date = base[-1].open_time.astimezone(UTC).date() if base else now.astimezone(UTC).date()
+    day_start = datetime.combine(session_date, datetime.min.time(), tzinfo=UTC)
     previous_close_time = day_start - timedelta(minutes=1)
     today = [candle for candle in base if candle.open_time >= day_start]
     previous_close = next(
@@ -272,6 +283,8 @@ def operator_settings(settings: Settings) -> dict:
             "ai_enabled": settings.ai_enabled,
             "alerts_enabled": settings.alerts_enabled,
             "paper_collection_enabled": settings.paper_collection_enabled,
+            "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
+            "telegram_reports_enabled": settings.telegram_reports_enabled,
             "trading_enabled": False,
         },
         "models": {
@@ -290,6 +303,10 @@ def operator_settings(settings: Settings) -> dict:
                 settings.slack_bot_token.get_secret_value() and settings.slack_channel_id
             ),
             "external_notifications_enabled": settings.alerts_enabled,
+            "telegram_reports_configured": bool(
+                settings.telegram_bot_token.get_secret_value() and settings.telegram_chat_id
+            ),
+            "telegram_reports_enabled": settings.telegram_reports_enabled,
         },
         "limits": {
             "daily_ai_budget_microusd": settings.ai_total_cost_limit_microusd_per_day,

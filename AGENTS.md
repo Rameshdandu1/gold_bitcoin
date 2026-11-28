@@ -23,6 +23,11 @@ Before coding: inspect `git status`, create/identify a task branch, reproduce th
 - Delta tokenized gold is **not** a perfect XAU/USD spot feed. Identify basis, instrument, mark/index/reference prices and holidays/sessions explicitly. BTC thresholds should be percent- or ATR-based; don't reuse fixed gold dollar targets.
 - CoinGlass data is cross-exchange/derived and must be tagged with source, exchange, symbol, timestamp, entitlement and refresh age; estimated liquidation maps are NOT exchange limit orders or guaranteed future trades. Never claim Delta India coverage without verifying supported exchanges/pairs.
 - All timestamps UTC in storage and APIs. Display user-selected timezone (default Asia/Kolkata). Time-based features must use **closed candles only**; no look-ahead. Preserve event-time and ingest-time separately.
+- Scheduled BTC five-minute reports are observations, not candidates or confirmations. Preserve one
+  immutable original per close, the market/publication cutoffs and evidence digest. Optional-source
+  failure must degrade only dependent fields; never delay or rewrite the original publication.
+  Reconstructed outage slots remain `MISSED`/backfill and must not be sent as live. Telegram report
+  delivery is independent of Slack/candidate eligibility and stays disabled by default.
 - Stream reconnect: exponential jitter backoff, rate-limit handling, re-subscribe, snapshot restore and sequence/checksum validation where provided. A broken/missing order-book sequence invalidates the book until resynchronization. Do not silently serve it as fresh.
 - Keep WebSocket receive/validation independent from disk latency: persist raw events through a bounded ordered queue and transactional batches. Queue exhaustion is a collector fault that must invalidate/restart the stream; never drop frames or widen freshness limits to hide backpressure.
 - Candle reconciliation may resume only from a complete clock-aligned interval after the latest reconnect. Earlier disconnected coverage remains unavailable; compare the healthy suffix with REST and retain explicit `WAIT`/`INVALID` reasons.
