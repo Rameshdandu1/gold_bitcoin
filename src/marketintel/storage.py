@@ -215,6 +215,16 @@ class Store:
             self._apply_phase6_evidence_migration(conn)
             self._apply_operator_observability_migration(conn)
             self._apply_btc_five_minute_report_migration(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS btc_alert_control ("
+                "id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, "
+                "changed_at TEXT, revision INTEGER NOT NULL)"
+            )
+            conn.execute("INSERT OR IGNORE INTO btc_alert_control VALUES (1,1,NULL,0)")
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations VALUES (?,?)",
+                ("0009_btc_alert_control", datetime.now(UTC).isoformat()),
+            )
             self._backfill_candidate_revision_identities(conn)
 
     def _apply_phase3_migration(self, conn: sqlite3.Connection) -> None:
@@ -2929,7 +2939,6 @@ class Store:
         payload_digest = hashlib.sha256(payload.encode()).hexdigest()
         delivery_id = hashlib.sha256(f"{report.report_id}|{destination_id}".encode()).hexdigest()
         now_text = report.generated_at_utc.astimezone(UTC).isoformat()
-        initial = "PENDING" if delivery_enabled else "SUPPRESSED"
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -2961,6 +2970,16 @@ class Store:
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("immutable report conflict for scheduled slot") from exc
+            control = self._btc_alert_control(conn)
+            eligible = (
+                delivery_enabled
+                and control["enabled"]
+                and (
+                    control["changed_at"] is None
+                    or report.scheduled_close_utc > datetime.fromisoformat(control["changed_at"])
+                )
+            )
+            initial = "PENDING" if eligible else "SUPPRESSED"
             conn.execute(
                 "INSERT INTO btc_report_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (
@@ -3232,6 +3251,54 @@ class Store:
             "parts": [dict(zip(part_fields, part, strict=True)) for part in part_rows],
         }
 
+    @staticmethod
+    def _btc_alert_control(conn: sqlite3.Connection) -> dict:
+        enabled, changed_at, revision = conn.execute(
+            "SELECT enabled, changed_at, revision FROM btc_alert_control WHERE id=1"
+        ).fetchone()
+        return {"enabled": bool(enabled), "changed_at": changed_at, "revision": revision}
+
+    def btc_alert_control(self) -> dict:
+        with self._conn() as conn:
+            return self._btc_alert_control(conn)
+
+    def set_btc_alerts_enabled(self, enabled: bool, *, now: datetime) -> dict:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            control = self._btc_alert_control(conn)
+            if control["enabled"] == enabled:
+                return control
+            stamp = now.astimezone(UTC).isoformat()
+            conn.execute(
+                "UPDATE btc_alert_control SET enabled=?, changed_at=?, revision=revision+1",
+                (enabled, stamp),
+            )
+            if not enabled:
+                conn.execute(
+                    "UPDATE btc_report_delivery_parts SET status='SUPPRESSED', "
+                    "retry_at_utc=NULL, lease_expires_at_utc=NULL, updated_at_utc=? "
+                    "WHERE status IN ('PENDING','RETRY','CLAIMED')",
+                    (stamp,),
+                )
+                conn.execute(
+                    "UPDATE btc_report_deliveries SET status='SUPPRESSED', updated_at_utc=? "
+                    "WHERE status IN ('PENDING','RETRY')",
+                    (stamp,),
+                )
+            return self._btc_alert_control(conn)
+
+    def btc_part_can_send(self, part: dict) -> bool:
+        # Stop may cancel an existing lease between claim and transport admission.
+        with self._conn() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM btc_report_delivery_parts WHERE delivery_id=? AND part_index=? "
+                    "AND status='CLAIMED' AND lease_owner=?",
+                    (part["delivery_id"], part["part_index"], part["owner"]),
+                ).fetchone()
+                is not None
+            )
+
     def claim_btc_report_part(
         self, owner: str, *, now: datetime, lease_seconds: int
     ) -> dict | None:
@@ -3241,6 +3308,8 @@ class Store:
         lease_text = (now + timedelta(seconds=lease_seconds)).astimezone(UTC).isoformat()
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if not self._btc_alert_control(conn)["enabled"]:
+                return None
             row = conn.execute(
                 "SELECT p.delivery_id, p.part_index, p.text, p.attempts, d.destination_id "
                 "FROM btc_report_delivery_parts p "
@@ -3292,11 +3361,22 @@ class Store:
         retry_text = retry_at.astimezone(UTC).isoformat() if retry_at else None
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # An admitted request can finish after Stop. Retain its receipt, but
+            # never requeue a transient failure from a cancelled lease.
+            if (
+                status == "RETRY"
+                and conn.execute(
+                    "SELECT 1 FROM btc_report_delivery_parts WHERE delivery_id=? AND part_index=? "
+                    "AND status='SUPPRESSED' AND lease_owner=?",
+                    (part["delivery_id"], part["part_index"], part["owner"]),
+                ).fetchone()
+            ):
+                status, retry_text = "SUPPRESSED", None
             updated = conn.execute(
                 "UPDATE btc_report_delivery_parts SET status=?, attempts=attempts+1, "
                 "retry_at_utc=?, lease_owner=NULL, lease_expires_at_utc=NULL, receipt_id=?, "
                 "last_error=?, updated_at_utc=? WHERE delivery_id=? AND part_index=? "
-                "AND status='CLAIMED' AND lease_owner=?",
+                "AND status IN ('CLAIMED','SUPPRESSED') AND lease_owner=?",
                 (
                     status,
                     retry_text,
@@ -3323,6 +3403,8 @@ class Store:
                 aggregate = "RECEIPT_UNKNOWN"
             elif "FAILED" in states:
                 aggregate = "FAILED"
+            elif "SUPPRESSED" in states:
+                aggregate = "SUPPRESSED"
             elif "RETRY" in states:
                 aggregate = "RETRY"
             else:

@@ -416,3 +416,76 @@ def test_authenticated_latest_history_and_delivery_api(tmp_path):
     assert status.json()["deliveries"] == {"SUPPRESSED": 1}
     delivery = client.get(f"/api/reports/btc/{report.report_id}/delivery", auth=auth)
     assert delivery.status_code == 200
+
+
+def test_stop_discards_retries_and_paused_slots_across_restart(tmp_path):
+    settings = _settings(
+        tmp_path,
+        telegram_reports_enabled=True,
+        telegram_bot_token="fixture",
+        telegram_chat_id="chat",
+    )
+    store = Store(settings.database_path)
+    service = BTCReportService(store, settings)
+    close = datetime(2026, 11, 28, 10, tzinfo=UTC)
+    first = service.generate(close, generated_at=close + timedelta(seconds=5))
+    worker = TelegramReportWorker(store, settings, transport=FakeTelegramTransport(["TRANSIENT"]))
+    assert worker.run_once_sync(owner="w", now=close + timedelta(seconds=6))
+    store.set_btc_alerts_enabled(False, now=close + timedelta(seconds=7))
+    restarted = Store(settings.database_path)
+    assert not restarted.btc_alert_control()["enabled"]
+    paused_close = close + timedelta(minutes=5)
+    paused = service.generate(paused_close, generated_at=paused_close + timedelta(seconds=5))
+    assert not worker.run_once_sync(owner="w", now=paused_close)
+    restarted.set_btc_alerts_enabled(True, now=paused_close + timedelta(seconds=6))
+    assert not worker.run_once_sync(owner="w", now=paused_close + timedelta(seconds=7))
+    for report in (first, paused):
+        assert store.btc_report_delivery(report.report_id)["status"] == "SUPPRESSED"
+    next_close = paused_close + timedelta(minutes=5)
+    service.generate(next_close, generated_at=next_close + timedelta(seconds=5))
+    assert worker.run_once_sync(owner="w", now=next_close + timedelta(seconds=6))
+
+
+def test_alert_control_requires_authenticated_request(tmp_path):
+    settings = _settings(tmp_path)
+    client = TestClient(create_app(settings, Store(settings.database_path)))
+    url = "/api/reports/btc/alerts"
+    assert client.put(url, json={"enabled": False}).status_code == 401
+    auth = ("operator", "fixture-password")
+    assert client.get(url, auth=auth).json()["enabled"] is True
+    stopped = client.put(url, auth=auth, json={"enabled": False}).json()
+    assert stopped["enabled"] is False
+    assert client.put(url, auth=auth, json={"enabled": False}).json() == stopped
+    assert client.get(url, auth=auth).json() == stopped
+    assert client.put(url, auth=auth, json={"enabled": True}).json()["enabled"]
+
+
+@pytest.mark.parametrize("outcome", ["ACKNOWLEDGED", "RETRY"])
+def test_stop_during_multipart_delivery_preserves_receipt_and_blocks_retries(tmp_path, outcome):
+    settings = _settings(
+        tmp_path,
+        telegram_reports_enabled=True,
+        telegram_bot_token="fixture",
+        telegram_chat_id="chat",
+        telegram_report_max_message_length=1500,
+    )
+    store = Store(settings.database_path)
+    close = datetime(2026, 11, 28, 10, tzinfo=UTC)
+    _seed(store, close)
+    report = BTCReportService(store, settings).generate(
+        close, generated_at=close + timedelta(seconds=5)
+    )
+    part = store.claim_btc_report_part("w", now=close, lease_seconds=30)
+    assert store.btc_part_can_send(part)
+    store.set_btc_alerts_enabled(False, now=close)
+    store.set_btc_alerts_enabled(True, now=close + timedelta(seconds=1))
+    assert not store.btc_part_can_send(part)
+    store.finish_btc_report_part(part, status=outcome, now=close + timedelta(seconds=2))
+    delivery = store.btc_report_delivery(report.report_id)
+    assert delivery["status"] == "SUPPRESSED"
+    assert delivery["parts"][0]["status"] == (
+        "ACKNOWLEDGED" if outcome == "ACKNOWLEDGED" else "SUPPRESSED"
+    )
+    assert (
+        store.claim_btc_report_part("w", now=close + timedelta(minutes=1), lease_seconds=30) is None
+    )

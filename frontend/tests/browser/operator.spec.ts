@@ -16,6 +16,7 @@ function candles(available = true) {
 }
 
 async function mockOperatorApi(page: Page, candleAvailable = true) {
+  let alerts = { enabled: true, revision: 0 }
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url())
     let body: unknown
@@ -24,6 +25,12 @@ async function mockOperatorApi(page: Page, candleAvailable = true) {
     else if (url.pathname === '/api/candidates') body = [candidate]
     else if (url.pathname === '/api/operator/settings') body = { features: { live_ingestion_enabled: true, ai_enabled: false, alerts_enabled: false, paper_collection_enabled: false, trading_enabled: false }, models: { openai: 'gpt-fixture', anthropic: 'claude-fixture' }, providers: { openai_configured: true, anthropic_configured: true, coinglass_enabled: false, coinglass_configured: false }, notifications: { dashboard_only_supported: true, slack_configured: false, external_notifications_enabled: false }, limits: { daily_ai_budget_microusd: 5_000_000, daily_ai_call_limit: 2, provider_call_limit: 1, provider_deadline_seconds: 90 }, market_data: { book_max_age_seconds: 10, reconciliation_max_age_seconds: 180, persistence_queue_size: 8192, persistence_batch_size: 256 }, risk: { fee_bps: '10', slippage_bps: '5', maximum_entry_drift_bps: '10', maximum_spread_bps: '10', minimum_net_reward_risk: '1.5' } }
     else if (url.pathname === '/api/reports/btc/history') body = [btcReport]
+    else if (url.pathname === '/api/reports/btc/alerts') {
+      if (route.request().method() === 'PUT') {
+        alerts = { enabled: route.request().postDataJSON().enabled, revision: alerts.revision + 1 }
+      }
+      body = alerts
+    }
     else if (url.pathname === '/api/reports/btc/status') body = btcReportStatus
     else if (url.pathname === '/api/health') body = { service: 'marketintel-api', timestamp_utc: now, live_ingestion_enabled: true, ai_enabled: false, alerts_enabled: false, paper_collection_enabled: false, trading_enabled: false, services: [{ service: 'GOLD_FAST', updated_at: now, state: 'WATCH', detail: 'No confirmed trigger' }], source_health: [source], budget: overview.budget, queue: overview.queue, warning: 'Research service. No order execution.' }
     else return route.fulfill({ status: 404, json: { detail: 'fixture route unavailable' } })
@@ -49,6 +56,10 @@ test('operator can inspect charts, flow, AI evidence, settings and health', asyn
   await expect(page.getByRole('heading', { name: 'BTC Reports' })).toBeVisible()
   await expect(page.getByText('Fixture report — observation only.')).toBeVisible()
   await expect(page.getByText('SUPPRESSED')).toBeVisible()
+  await page.getByRole('button', { name: 'Stop alerts' }).click()
+  await expect(page.getByText('Telegram alerts stopped')).toBeVisible()
+  await page.getByRole('button', { name: 'Start alerts' }).click()
+  await expect(page.getByRole('button', { name: 'Stop alerts' })).toBeVisible()
 
   await page.getByRole('button', { name: 'AI Consensus' }).click()
   await expect(page.getByRole('heading', { name: 'AI Consensus' })).toBeVisible()
