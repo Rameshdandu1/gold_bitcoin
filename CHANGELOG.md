@@ -28,6 +28,8 @@ The project uses four-part release versions for shipped milestones.
   exact degraded/healthy Telegram preview with fake transports and synthetic fixtures.
 - Keep trading, paid AI, live collection and real notifications disabled during verification. No
   Telegram request, device-rendering check or deployment ran.
+- Document the separate default-off Slack and Telegram operator gates, receipt uncertainty and
+  bounded Windows/device validation steps.
 
 ## [0.6.3.0] - 2026-11-29
 

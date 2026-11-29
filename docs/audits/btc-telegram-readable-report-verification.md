@@ -1,7 +1,7 @@
 # BTC phone-readable Telegram verification
 
-Date: 2026-11-29  
-Branch: `feature/btc-telegram-readable-report`  
+Date: 2026-11-29
+Branch: `feature/btc-telegram-readable-report`
 Starting revision: `021ba5eb7f4934fe8bd993822724807199960024`
 
 ## Implemented contract
