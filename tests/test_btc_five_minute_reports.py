@@ -304,6 +304,7 @@ def test_telegram_parts_ack_retry_and_ambiguous_timeout(tmp_path):
         telegram_chat_id="fixture-chat",
         telegram_report_max_attempts=3,
         telegram_report_max_message_length=1500,
+        telegram_report_delivery_format="HTML_COMPATIBILITY",
     )
     store = Store(settings.database_path)
     close = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
@@ -318,6 +319,7 @@ def test_telegram_parts_ack_retry_and_ambiguous_timeout(tmp_path):
     assert worker.run_once_sync(owner="fixture", now=close + timedelta(seconds=6))
     assert worker.run_once_sync(owner="fixture", now=close + timedelta(seconds=7))
     pending = store.btc_report_delivery(report.report_id)
+    assert all(part["payload_type"] == "HTML_V1" for part in pending["parts"])
     assert pending["parts"][0]["status"] == "ACKNOWLEDGED"
     assert pending["parts"][1]["status"] == "RETRY"
     for second in range(10, 20):
@@ -475,6 +477,7 @@ def test_stop_during_multipart_delivery_preserves_receipt_and_blocks_retries(tmp
         telegram_bot_token="fixture",
         telegram_chat_id="chat",
         telegram_report_max_message_length=1500,
+        telegram_report_delivery_format="HTML_COMPATIBILITY",
     )
     store = Store(settings.database_path)
     close = datetime(2026, 11, 28, 10, tzinfo=UTC)

@@ -34,15 +34,17 @@ presence is not evidence both providers are currently available. Prices are quot
 the verified Delta instrument. Gold qualification remains tokenized XAUT/PAXG, not spot gold.
 
 Allowed CORS origins are an exact operator list. No wildcard origin or client-supplied identity
-header is trusted. Provider keys, Slack tokens and budget pricing are never returned.
+header is trusted. Provider keys, Slack tokens, Telegram bot tokens and budget pricing are never
+returned.
 
 ## External integrations
 
 Delta public REST/WS, OpenAI Responses structured parsing, Anthropic Messages structured parsing,
-CoinGlass V4 and Slack Web API are behind environment configuration. AI, CoinGlass, live ingestion
-and Slack delivery are disabled by default. Configuring credentials does not authorize tests to make
-paid calls or send messages. Current model/account entitlement and actual Slack delivery require a
-separate bounded operator-approved smoke test.
+CoinGlass V4, Slack Web API and Telegram Bot API are behind environment configuration. AI,
+CoinGlass, live ingestion, Slack candidate delivery and Telegram BTC-report delivery are disabled
+by default. Configuring credentials does not authorize tests to make paid calls or send messages.
+Current model/account entitlement and actual Slack or Telegram delivery require separate bounded,
+operator-approved smoke tests.
 
 The research summary uses the same operator authentication as every non-liveness route. Ordinary
 detail, opportunity, count and report inputs share the frozen holdout projection. The deliberate
@@ -53,14 +55,16 @@ zero. Dataset mode, hashes and counts come from the selected immutable experimen
 records and raw provider payloads are not returned.
 `NOT_STARTED`, `EXPLORATORY` and insufficient-evidence labels are evidence states, not zero return
 or a failed-strategy result. It returns counts and classifications, not secrets or dataset rows.
-# BTC five-minute report reads
+## BTC five-minute report reads
 
 All routes below use the existing single-operator authentication middleware:
 
 - `GET /api/reports/btc/latest` returns the latest immutable report or `404`.
 - `GET /api/reports/btc/history?limit=100&offset=0` returns bounded newest-first history.
-- `GET /api/reports/btc/{report_id}/delivery` returns destination-safe delivery and per-part
-  acknowledgment state. It never returns a bot token.
+- `GET /api/reports/btc/{report_id}/delivery` returns destination-safe delivery state. `parts`
+  contains only the active representation with contiguous `part_index` values and matching
+  `total_parts`; dormant or rejected representations remain under `audit_alternatives`. It never
+  returns a bot token or message content.
 - `GET /api/reports/btc/status?limit=100` returns generated/degraded/missed slot counts, delivery
   counts, queue depth, latest generation lag and acknowledged latency when available.
 

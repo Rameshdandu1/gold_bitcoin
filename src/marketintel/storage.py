@@ -12,6 +12,7 @@ from pathlib import Path
 
 from marketintel.analysis import CanonicalAnalysis, candidate_revision_id
 from marketintel.btc_reports import BTCFiveMinuteReport
+from marketintel.btc_telegram import TelegramDeliveryPayload, TelegramPayloadType
 from marketintel.delta import OrderBookAssembler
 from marketintel.models import (
     AnalystAssessment,
@@ -225,6 +226,7 @@ class Store:
                 "INSERT OR IGNORE INTO schema_migrations VALUES (?,?)",
                 ("0009_btc_alert_control", datetime.now(UTC).isoformat()),
             )
+            self._apply_btc_readable_telegram_migration(conn)
             self._backfill_candidate_revision_identities(conn)
 
     def _apply_phase3_migration(self, conn: sqlite3.Connection) -> None:
@@ -609,6 +611,24 @@ class Store:
             );
             CREATE INDEX btc_report_delivery_claim
                 ON btc_report_delivery_parts (status, retry_at_utc, lease_expires_at_utc);
+        """)
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?, ?)",
+            (migration_id, datetime.now(UTC).isoformat()),
+        )
+
+    def _apply_btc_readable_telegram_migration(self, conn: sqlite3.Connection) -> None:
+        """Version immutable Telegram payloads while retaining legacy queued text."""
+        migration_id = "0010_btc_readable_telegram_delivery"
+        if conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_id=?", (migration_id,)
+        ).fetchone():
+            return
+        conn.executescript("""
+            ALTER TABLE btc_report_delivery_parts
+                ADD COLUMN format_version TEXT NOT NULL DEFAULT 'btc-telegram-plain-v1';
+            ALTER TABLE btc_report_delivery_parts
+                ADD COLUMN payload_type TEXT NOT NULL DEFAULT 'PLAIN_TEXT_V1';
         """)
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?, ?)",
@@ -3019,13 +3039,30 @@ class Store:
         report: BTCFiveMinuteReport,
         *,
         destination_id: str,
-        parts: tuple[str, ...],
+        parts: tuple[str, ...] | None = None,
+        payloads: tuple[TelegramDeliveryPayload, ...] | None = None,
+        fallback_payloads: tuple[TelegramDeliveryPayload, ...] = (),
         delivery_enabled: bool,
         revision: str | None = None,
     ) -> BTCFiveMinuteReport:
         """Commit the immutable report and all delivery intents in one transaction."""
-        if not parts:
+        if parts is not None and payloads is not None:
+            raise ValueError("Use either legacy parts or typed Telegram payloads, not both")
+        selected_payloads = payloads or tuple(
+            TelegramDeliveryPayload(
+                format_version="btc-telegram-plain-v1",
+                payload_type=TelegramPayloadType.PLAIN_TEXT_V1,
+                content=text,
+            )
+            for text in (parts or ())
+        )
+        if not selected_payloads:
             raise ValueError("A BTC report requires at least one delivery part")
+        if fallback_payloads and any(
+            payload.payload_type is not TelegramPayloadType.RICH_BLOCKS_V1
+            for payload in selected_payloads
+        ):
+            raise ValueError("Fallback payloads require a rich primary payload")
         payload = json.dumps(report.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         payload_digest = hashlib.sha256(payload.encode()).hexdigest()
         delivery_id = hashlib.sha256(f"{report.report_id}|{destination_id}".encode()).hexdigest()
@@ -3078,23 +3115,33 @@ class Store:
                     report.report_id,
                     destination_id,
                     initial,
-                    len(parts),
+                    len(selected_payloads),
                     now_text,
                     now_text,
                 ),
             )
-            for index, text in enumerate(parts):
+            persisted_payloads = (*selected_payloads, *fallback_payloads)
+            for index, delivery_payload in enumerate(persisted_payloads):
+                part_status = (
+                    initial
+                    if index < len(selected_payloads)
+                    else "FALLBACK_READY"
+                    if eligible
+                    else "SUPPRESSED"
+                )
                 conn.execute(
                     "INSERT INTO btc_report_delivery_parts "
-                    "(delivery_id, part_index, text_digest, text, status, updated_at_utc) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "(delivery_id, part_index, text_digest, text, status, updated_at_utc, "
+                    "format_version, payload_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         delivery_id,
                         index,
-                        hashlib.sha256(text.encode()).hexdigest(),
-                        text,
-                        initial,
+                        hashlib.sha256(delivery_payload.content.encode()).hexdigest(),
+                        delivery_payload.content,
+                        part_status,
                         now_text,
+                        delivery_payload.format_version,
+                        delivery_payload.payload_type.value,
                     ),
                 )
             conn.execute(
@@ -3316,7 +3363,8 @@ class Store:
                 return None
             part_rows = conn.execute(
                 "SELECT part_index, text_digest, status, attempts, retry_at_utc, receipt_id, "
-                "last_error, updated_at_utc FROM btc_report_delivery_parts "
+                "last_error, updated_at_utc, format_version, payload_type "
+                "FROM btc_report_delivery_parts "
                 "WHERE delivery_id=? ORDER BY part_index",
                 (row[0],),
             ).fetchall()
@@ -3329,17 +3377,41 @@ class Store:
             "receipt_id",
             "last_error",
             "updated_at_utc",
+            "format_version",
+            "payload_type",
         )
+        persisted_parts = [dict(zip(part_fields, part, strict=True)) for part in part_rows]
+        fallback_active = any(part["status"] == "FORMAT_REJECTED" for part in persisted_parts)
+        if fallback_active:
+            active_parts = [part for part in persisted_parts if part["status"] != "FORMAT_REJECTED"]
+            alternatives = [part for part in persisted_parts if part["status"] == "FORMAT_REJECTED"]
+        else:
+            active_parts = persisted_parts[: int(row[3])]
+            alternatives = persisted_parts[int(row[3]) :]
+
+        exposed_parts = []
+        for ordinal, part in enumerate(active_parts):
+            exposed = dict(part)
+            exposed["storage_part_index"] = exposed["part_index"]
+            exposed["part_index"] = ordinal
+            exposed_parts.append(exposed)
+        audit_alternatives = []
+        for part in alternatives:
+            alternative = dict(part)
+            alternative["storage_part_index"] = alternative.pop("part_index")
+            audit_alternatives.append(alternative)
+
         return {
             "delivery_id": row[0],
             "report_id": report_id,
             "destination_id": row[1],
             "status": row[2],
-            "total_parts": row[3],
+            "total_parts": len(exposed_parts),
             "created_at_utc": row[4],
             "updated_at_utc": row[5],
             "last_error": row[6],
-            "parts": [dict(zip(part_fields, part, strict=True)) for part in part_rows],
+            "parts": exposed_parts,
+            "audit_alternatives": audit_alternatives,
         }
 
     @staticmethod
@@ -3368,7 +3440,7 @@ class Store:
                 conn.execute(
                     "UPDATE btc_report_delivery_parts SET status='SUPPRESSED', "
                     "retry_at_utc=NULL, lease_expires_at_utc=NULL, updated_at_utc=? "
-                    "WHERE status IN ('PENDING','RETRY','CLAIMED')",
+                    "WHERE status IN ('PENDING','RETRY','CLAIMED','FALLBACK_READY')",
                     (stamp,),
                 )
                 conn.execute(
@@ -3402,7 +3474,8 @@ class Store:
             if not self._btc_alert_control(conn)["enabled"]:
                 return None
             row = conn.execute(
-                "SELECT p.delivery_id, p.part_index, p.text, p.attempts, d.destination_id "
+                "SELECT p.delivery_id, p.part_index, p.text, p.attempts, d.destination_id, "
+                "p.format_version, p.payload_type "
                 "FROM btc_report_delivery_parts p "
                 "JOIN btc_report_deliveries d ON d.delivery_id=p.delivery_id "
                 "WHERE ((p.status IN ('PENDING','RETRY') AND "
@@ -3410,7 +3483,7 @@ class Store:
                 "(p.status='CLAIMED' AND p.lease_expires_at_utc<?)) "
                 "AND NOT EXISTS (SELECT 1 FROM btc_report_delivery_parts prior "
                 "WHERE prior.delivery_id=p.delivery_id AND prior.part_index<p.part_index "
-                "AND prior.status!='ACKNOWLEDGED') "
+                "AND prior.status NOT IN ('ACKNOWLEDGED','FORMAT_REJECTED')) "
                 "ORDER BY d.created_at_utc, p.delivery_id, p.part_index LIMIT 1",
                 (now_text, now_text),
             ).fetchone()
@@ -3432,8 +3505,64 @@ class Store:
             "text": row[2],
             "attempts": row[3],
             "destination_id": row[4],
+            "format_version": row[5],
+            "payload_type": row[6],
             "owner": owner,
         }
+
+    def activate_btc_report_fallback(self, part: dict, *, now: datetime, error: str) -> bool:
+        """Activate pre-persisted HTML only after a definitive rich-format rejection."""
+        now_text = now.astimezone(UTC).isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT status, payload_type FROM btc_report_delivery_parts "
+                "WHERE delivery_id=? AND part_index=? AND lease_owner=?",
+                (part["delivery_id"], part["part_index"], part["owner"]),
+            ).fetchone()
+            if current is None:
+                raise ValueError("BTC report delivery lease was lost")
+            if current[0] == "SUPPRESSED" or not self._btc_alert_control(conn)["enabled"]:
+                return False
+            if current != ("CLAIMED", TelegramPayloadType.RICH_BLOCKS_V1.value):
+                raise ValueError("Only a claimed rich payload can activate compatibility fallback")
+            fallback_count = conn.execute(
+                "SELECT COUNT(*) FROM btc_report_delivery_parts "
+                "WHERE delivery_id=? AND status='FALLBACK_READY'",
+                (part["delivery_id"],),
+            ).fetchone()[0]
+            terminal_status = "FORMAT_REJECTED" if fallback_count else "FAILED"
+            conn.execute(
+                "UPDATE btc_report_delivery_parts SET status=?, attempts=attempts+1, "
+                "lease_owner=NULL, lease_expires_at_utc=NULL, last_error=?, updated_at_utc=? "
+                "WHERE delivery_id=? AND part_index=? AND status='CLAIMED' AND lease_owner=?",
+                (
+                    terminal_status,
+                    error,
+                    now_text,
+                    part["delivery_id"],
+                    part["part_index"],
+                    part["owner"],
+                ),
+            )
+            if fallback_count:
+                conn.execute(
+                    "UPDATE btc_report_delivery_parts SET status='PENDING', updated_at_utc=? "
+                    "WHERE delivery_id=? AND status='FALLBACK_READY'",
+                    (now_text, part["delivery_id"]),
+                )
+            conn.execute(
+                "UPDATE btc_report_deliveries SET status=?, total_parts=?, updated_at_utc=?, "
+                "last_error=? WHERE delivery_id=?",
+                (
+                    "PENDING" if fallback_count else "FAILED",
+                    fallback_count or 1,
+                    now_text,
+                    error,
+                    part["delivery_id"],
+                ),
+            )
+            return bool(fallback_count)
 
     def finish_btc_report_part(
         self,
@@ -3488,15 +3617,18 @@ class Store:
                     (part["delivery_id"],),
                 ).fetchall()
             ]
-            if states and all(item == "ACKNOWLEDGED" for item in states):
+            active_states = [
+                item for item in states if item not in {"FALLBACK_READY", "FORMAT_REJECTED"}
+            ]
+            if active_states and all(item == "ACKNOWLEDGED" for item in active_states):
                 aggregate = "ACKNOWLEDGED"
-            elif "RECEIPT_UNKNOWN" in states:
+            elif "RECEIPT_UNKNOWN" in active_states:
                 aggregate = "RECEIPT_UNKNOWN"
-            elif "FAILED" in states:
+            elif "FAILED" in active_states:
                 aggregate = "FAILED"
-            elif "SUPPRESSED" in states:
+            elif "SUPPRESSED" in active_states:
                 aggregate = "SUPPRESSED"
-            elif "RETRY" in states:
+            elif "RETRY" in active_states:
                 aggregate = "RETRY"
             else:
                 aggregate = "PENDING"

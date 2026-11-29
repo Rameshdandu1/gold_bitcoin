@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 
 The project uses four-part release versions for shipped milestones.
 
+## [0.6.4.0] - 2026-11-29
+
+### Added
+
+- Render the immutable five-minute BTC assessment as a phone-readable Telegram rich message with
+  native headings, tables, ordered interpretation and deterministic bounded HTML compatibility.
+- Persist delivery format, exact payload bytes and dormant fallback alternatives with a safe
+  migration for already queued plain-text reports.
+
+### Fixed
+
+- Keep previous/current horizons, zero values, units, small funding rates, public story links and
+  source timestamps factual across healthy, degraded and missing-slot reports.
+- Retry only proven pre-dispatch network failures, quarantine ambiguous dispatch outcomes and
+  activate fallback only for an explicit rich-method/schema rejection.
+- Expose contiguous active delivery progress separately from immutable dormant or rejected audit
+  alternatives, including restart and Stop-alert recovery behavior.
+
+### Evidence and safety
+
+- Pass 335 offline Python tests, Ruff lint/format, compilation, frontend typecheck/build and the
+  exact degraded/healthy Telegram preview with fake transports and synthetic fixtures.
+- Keep trading, paid AI, live collection and real notifications disabled during verification. No
+  Telegram request, device-rendering check or deployment ran.
+- Document the separate default-off Slack and Telegram operator gates, receipt uncertainty and
+  bounded Windows/device validation steps.
+
 ## [0.6.3.0] - 2026-11-29
 
 ### Added

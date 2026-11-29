@@ -33,3 +33,9 @@ default.
 - Slack is implemented and fake-transport tested; Telegram/email are not claimed.
 - No real message, paid model call, service installation or deployment is part of development
   verification.
+
+## Later scope note
+
+This Phase 3 decision still governs candidate and consensus alerts. The independent five-minute BTC
+observation publisher added default-off Telegram report delivery in release 0.6.4.0; it neither
+replaces nor reuses the Slack candidate outbox described by this ADR.

@@ -162,6 +162,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                 "0006_phase6_evidence_integrity",
                 "0007_operator_observability",
                 "0008_btc_five_minute_reports",
+                "0010_btc_readable_telegram_delivery",
             }.issubset(store.migration_ids()),
             "operator_authentication": (
                 not settings.operator_auth_enabled

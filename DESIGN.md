@@ -45,6 +45,26 @@ is not blindly resent. Bot tokens are read only from settings and never returned
 operator APIs. Slack candidate alerts remain independent. Migration
 `0008_btc_five_minute_reports` is additive and contains no execution or account table.
 
+The delivery projection is separate from the immutable plain-text report/API contract. The
+`btc-5m-v2` typed report and its immediately preceding scheduled report feed a native rich-block
+renderer; delivery code never parses `rendered_text`. Migration
+`0010_btc_readable_telegram_delivery` versions the exact payload type and content on each delivery
+row while defaulting pre-existing rows to legacy plain text. Automatic mode persists one native
+rich payload plus dormant HTML compatibility parts atomically. Only an explicit rich-method
+rejection may retire the rich row and activate those already-persisted parts. Proven pre-dispatch
+connect/pool failures are retryable; read/write/protocol failures and malformed success responses
+stay `RECEIPT_UNKNOWN` because Telegram may have accepted the message. Neither ambiguity nor an
+unrelated HTTP error activates fallback. `HTML_COMPATIBILITY` is an operator-selected path for
+environments known not to support the rich method. Delivery reads expose only the active
+representation with contiguous ordinals and retain dormant/rejected rows under explicit audit
+alternatives.
+
+The seven-section phone projection distinguishes prior/current 4–24h bias, 1–4h context and 5m
+bias; labels indicator windows and units; uses native tables with right-aligned readings; shows
+explicit unavailable/stale evidence; validates public HTTPS story links; and groups source ages in
+a collapsed coverage block. This presentation is deterministic and uncalibrated. It introduces no
+AI confidence, signal probability, order path or execution behavior.
+
 **Status**: v0.6 implementation / Phase 6 offline contract corrections implemented; external validation follows. **Scope**: deterministic analysis plus opt-in dual-AI
 review and Slack alerts; all external paths are disabled by default and order execution is absent. **Deployment**: native Windows Server
 2022/2025 initially; Python worker/API run as Windows services after validation. Linux VM/docker

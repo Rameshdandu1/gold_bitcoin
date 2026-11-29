@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     telegram_report_max_attempts: int = Field(default=3, ge=1, le=10)
     telegram_report_lease_seconds: int = Field(default=30, ge=5, le=300)
     telegram_report_max_message_length: int = Field(default=3900, ge=256, le=4096)
+    telegram_report_delivery_format: str = Field(
+        default="AUTO_RICH", pattern="^(AUTO_RICH|HTML_COMPATIBILITY)$"
+    )
     btc_context_timeout_seconds: float = Field(default=10, ge=1, le=60)
     btc_context_poll_seconds: int = Field(default=60, ge=15, le=3600)
     binance_context_enabled: bool = False

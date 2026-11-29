@@ -1,8 +1,8 @@
 # Native Windows operation and recovery
 
 This is a staged single-host research runbook for Windows Server 2022/2025. It does not claim that a
-Windows service installation, external provider, live feed soak, Slack delivery or deployment was
-performed during Phase 3 development.
+Windows service installation, external provider, live feed soak, Slack delivery, Telegram BTC
+report delivery or deployment was performed during Phase 3 development.
 
 Use the prepared [bounded command pack](OPERATIONAL_VALIDATION_COMMAND_PACK.md) and
 [PASS/FAIL/BLOCKED/NOT_RUN worksheet](audits/operational-validation-template.md) for destination
@@ -25,9 +25,10 @@ notepad .env
 
 Set unique `OPERATOR_USERNAME`/`OPERATOR_PASSWORD`. Leave ingestion, AI and alerts false initially.
 AI additionally requires two explicit model IDs/keys, verified non-zero pricing and spend caps,
-and fee/slippage assumptions. Slack is optional for dashboard-only operation and remains a separate
-alert readiness gate. Credentials alone are not permission for a paid smoke test. The project
-contains no exchange key or order setting.
+and fee/slippage assumptions. Slack candidate alerts and Telegram BTC reports are optional for
+dashboard-only operation and remain separate delivery-readiness gates. Credentials alone are not
+permission for a paid smoke test or real notification. The project contains no exchange key or
+order setting.
 
 After explicit request/cost authorization, the bounded smoke command reserves the daily ledger
 before making at most one call per provider:
@@ -191,8 +192,9 @@ checks validate code paths, not the destination host.
    states rather than substituting data.
 4. Under explicit provider budgets, verify configured and returned GPT/Claude model identities with
    the same canonical input. One-provider failure must remain WAIT/unavailable.
-5. Send one explicitly authorized test notification only after stale/terminal suppression checks;
-   retain the remote receipt or `RECEIPT_UNKNOWN` state.
+5. Test Slack candidate alerts and Telegram BTC reports only with separately authorized
+   destinations after stale/terminal suppression checks; retain each remote receipt or explicit
+   `RECEIPT_UNKNOWN` state.
 6. Freeze prospective selection/cost rules before collection. Synthetic/retrospective outcomes do
    not count as elapsed prospective evidence.
 
@@ -255,7 +257,9 @@ authenticated checks.
 - Verify OpenAI/Anthropic account/model access and official current pricing in one bounded,
   explicitly authorized smoke test.
 - Verify CoinGlass plan, instruments, license and redistribution rights separately.
-- Authorize a private Slack channel and one real message only in a separate operator-approved test.
+- Authorize Slack candidate and Telegram BTC-report destinations separately. Verify one bounded
+  message on each channel only in its own operator-approved test; include the Telegram client/device
+  rendering check before enabling recurring reports.
 - Execute Task Scheduler installation, reboot recovery, log rotation and backup restore on the
   intended Windows host.
 - Keep execution absent. Passing checks or dual-model agreement does not establish profitability.
