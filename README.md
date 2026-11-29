@@ -25,12 +25,16 @@ computed only from required Delta candles, executed trades and a validated book;
 disabled optional sources are displayed separately and cannot make `FRESH` unreachable.
 
 Authenticated APIs expose latest/history/delivery/status, and the operator UI includes a BTC
-Reports view. Telegram is disabled by default, independent of Slack, splits only at section
-boundaries, truncates an oversized section only in its delivery copy while keeping the complete
-dashboard report, persists message IDs, honors provider `retry_after`, and quarantines ambiguous
-timeouts as `RECEIPT_UNKNOWN`. No real message or provider request was made during offline
-implementation. See the [report contract and Windows runbook](docs/BTC_FIVE_MINUTE_REPORT.md) and
-the [verification record](docs/audits/btc-five-minute-report-verification.md).
+Reports view. Telegram is disabled by default and independent of Slack. Delivery now prefers one
+native `sendRichMessage` payload with headings, lists and tables rendered directly from typed
+report fields. A pre-persisted, length-bounded HTML `sendMessage` copy activates only after a
+definitive rich-format rejection or through explicit compatibility configuration; an ambiguous
+timeout never triggers another send. Exact payload bytes, format version, receipts, provider
+`retry_after` and uncertain outcomes remain durable across restart. Existing queued plain-text
+rows remain compatible. No real message or provider request was made during offline
+implementation, and phone-device rendering remains an operational check. See the
+[report contract and Windows runbook](docs/BTC_FIVE_MINUTE_REPORT.md) and the
+[verification record](docs/audits/btc-telegram-readable-report-verification.md).
 
 ## Operator observability and live-data reliability (2026-11-24)
 

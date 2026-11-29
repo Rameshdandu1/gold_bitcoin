@@ -25,7 +25,33 @@ not change the six engines, Gold processing, dual-review gates, Slack alerts or 
   bounded retry/backoff. Run both processes against the same `DATABASE_PATH` for live operation.
 
 Migration `0008_btc_five_minute_reports` adds the immutable reports and context journal, schedule
-status, durable delivery records and per-part acknowledgment state.
+status, durable delivery records and per-part acknowledgment state. Additive migration
+`0010_btc_readable_telegram_delivery` records each Telegram payload's format version and type;
+existing queued rows migrate as legacy plain text and remain sendable.
+
+## Phone-readable Telegram projection
+
+The report's plain-text `rendered_text`, authenticated API and history contract remain unchanged.
+Telegram delivery is a separate deterministic projection over the typed current report and the
+typed immediately preceding scheduled report. It does not parse the plain-text rendering.
+
+- `AUTO_RICH` (default) persists one native `sendRichMessage` payload plus dormant HTML
+  compatibility parts in the same transaction as the report. The rich payload uses Telegram
+  headings, tables, ordered lists, details and footer blocks. Values have human labels, explicit
+  windows/venues/units, proper signs and small-funding precision.
+- Dormant HTML parts activate only when Telegram definitively rejects the rich method or schema.
+  Proven connect/pool failures before dispatch can retry. A read/write/protocol failure or malformed
+  success response remains `RECEIPT_UNKNOWN` and never activates a second representation.
+- `HTML_COMPATIBILITY` selects the pre-rendered HTML path up front for a known-incompatible
+  destination. Parts stay within the configured post-parse Telegram limit, split between semantic
+  sections/rows, use valid HTML escaping, and reserve space for numbered part headings.
+- The exact selected content is immutable. Transient retry and restart resend the same bytes.
+  Receipts, ordering, stop/start suppression and legacy queued plain messages retain their prior
+  behavior.
+- Delivery status returns contiguous active-part ordinals and `total_parts`; dormant or rejected
+  representations remain available separately as `audit_alternatives`.
+- Story links are included only when they are public HTTPS URLs. Missing or failed optional sources
+  appear as coverage states rather than fabricated zeroes or claims that no event occurred.
 
 ## Start and stop BTC Telegram alerts
 
@@ -77,7 +103,7 @@ source without stopping other sources or the scheduled Delta-based report.
 | Alternative.me | Daily Fear & Greed with effective and receipt times | Not called |
 | Marketaux | Key-gated BTC news, stable story deduplication and failed-check state | Credentials/quota not verified |
 | FRED | Key-gated DGS2, DGS10, SP500 and NASDAQCOM effective-session observations | Credentials/quota not verified |
-| Telegram | Plain-text Bot API, section-boundary multipart messages, per-part receipts, 429 retry-after, uncertain timeout state | Fake transport only; no real message sent |
+| Telegram | Native rich Bot API plus bounded HTML compatibility, immutable payloads, per-part receipts, 429 retry-after, uncertain timeout state | Fake transport only; no real message or phone-device check |
 
 No DXY or FedWatch value is inferred. CoinGlass liquidation/ETF capability remains unavailable
 unless an allowed endpoint and the configured plan are verified. REST OHLC repair never claims to
@@ -97,6 +123,12 @@ Offline labelled fixture preview (no network, no Telegram):
 
 ```powershell
 .\.venv\Scripts\python.exe -m marketintel.btc_reports --fixture-preview
+```
+
+Exact healthy/degraded Telegram rich JSON and HTML compatibility preview (no network, no send):
+
+```powershell
+.\.venv\Scripts\python.exe -m marketintel.btc_reports --fixture-preview --telegram-preview
 ```
 
 Preview a stored historical boundary without delivery:
@@ -132,6 +164,7 @@ Enable real Telegram only after a separately authorized destination check:
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = "<server-side secret>"
 $env:TELEGRAM_CHAT_ID = "<authorized destination>"
+$env:TELEGRAM_REPORT_DELIVERY_FORMAT = "AUTO_RICH" # or explicit HTML_COMPATIBILITY
 $env:TELEGRAM_REPORTS_ENABLED = "true"
 .\.venv\Scripts\python.exe -m marketintel.btc_reports --once
 ```

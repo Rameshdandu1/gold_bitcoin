@@ -17,6 +17,24 @@
 - [ ] Run a destination-host live hourly boundary/restart soak; no exchange or Telegram call is
   performed by the offline acceptance suite.
 
+### Phone-readable Telegram delivery (2026-11-29)
+
+- [x] Render all seven sections from typed current/previous reports as one native rich message,
+  with readable headings, ordered interpretation, native tables, explicit units and unavailable
+  states; retain the existing plain-text API/history contract.
+- [x] Add deterministic post-parse-length-bounded HTML compatibility parts with valid escaping,
+  public HTTPS news-link validation and section/row-aware splitting.
+- [x] Persist exact payload type, format version and content before sending; preserve byte-identical
+  retries, legacy queued text, receipts, ordered delivery, `retry_after` and restart behavior.
+- [x] Activate compatibility parts only after definitive rich-format rejection or explicit
+  `HTML_COMPATIBILITY`; keep ambiguous timeouts quarantined without fallback.
+- [x] Classify transport failures by dispatch certainty and expose active delivery progress
+  separately from immutable dormant/rejected representation audit rows.
+- [x] Add healthy/degraded, previous/missing-previous, sign/zero/funding, markup, long-message,
+  migration, fake-transport and negative fallback regressions plus an offline Windows preview.
+- [ ] Verify the native rich rendering on an authorized iPhone/Telegram client and the destination
+  Bot API capability. No real Telegram request was made by this implementation.
+
 - [x] Immutable UTC five-minute reports with IST display, five-second grace, evidence/publication
   cutoffs, schema/rule versions, exact previous-slot comparison and separate replay/revision modes.
 - [x] Atomic report plus ordered multipart delivery intent, concurrent/restart idempotency,
