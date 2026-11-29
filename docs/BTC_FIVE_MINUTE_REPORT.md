@@ -211,14 +211,15 @@ After the late hourly backfill, only the following five-minute slot uses it:
 === OFFLINE FIXTURE AFTER HOURLY BACKFILL ===
 1. ASSESSMENT
 2026-11-28 15:35:00 IST | NEUTRAL -> BEARISH | WAIT.
-4-24h=NEUTRAL; 1-4h=NEUTRAL; quality=INCOMPLETE.
+4-24h=NEUTRAL; 1-4h=NEUTRAL; quality=FRESH.
 
 2. LATEST DATA
 4h ATR(14)=16.00; hourly evidence=240 closed 1h candles; 59 complete 4h candles.
 ```
 
-The remaining sections still state that fixture trade flow and book evidence are unavailable, so
-overall core quality correctly remains `INCOMPLETE`; higher-horizon availability alone is not
-mislabelled as complete Delta quality. The command prints both complete messages and all explicit
-unavailable-source reasons.
+Both slots include a stored current Delta trade and a fresh, validated book. The first remains
+`INCOMPLETE` because its required 1h/4h horizon evidence is absent. The following slot uses the
+hourly backfill and has every required Delta input, so its core quality is `FRESH`. Optional-source
+coverage remains explicit and does not downgrade that core result. The command prints both complete
+messages and every unavailable-source reason.
 Synthetic fixtures do not demonstrate live delivery, latency, forecast accuracy or profitability.
