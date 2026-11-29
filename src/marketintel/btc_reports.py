@@ -11,8 +11,10 @@ import asyncio
 import hashlib
 import json
 import math
+import sys
 import tempfile
 import uuid
+import zlib
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
@@ -22,8 +24,13 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from marketintel.btc_telegram import (
+    TelegramDeliveryPayload,
+    TelegramPayloadType,
+    render_telegram_report,
+)
 from marketintel.config import Settings
-from marketintel.delta import DeltaDataIntegrityError
+from marketintel.delta import DeltaDataIntegrityError, parse_book_message, parse_trade_message
 from marketintel.features import FeatureIntegrityError, resample_closed_candles, structure_events
 from marketintel.models import Candle
 
@@ -75,6 +82,31 @@ class SourceProvenance(BaseModel):
         )
         if any(value is not None and value.utcoffset() is None for value in values):
             raise ValueError("Source timestamps must be timezone aware")
+        return self
+
+
+class ReportContextItem(BaseModel):
+    """Typed point-in-time context retained for delivery rendering."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: str
+    venue: str
+    instrument: str
+    metric: str
+    value: str
+    unit: str
+    effective_at_utc: datetime
+    observed_at_utc: datetime | None = None
+    received_at_utc: datetime
+    freshness: Literal["FRESH", "STALE", "INCOMPLETE", "UNAVAILABLE"]
+    source_url: str
+
+    @model_validator(mode="after")
+    def aware_timestamps(self) -> ReportContextItem:
+        values = (self.effective_at_utc, self.observed_at_utc, self.received_at_utc)
+        if any(value is not None and value.utcoffset() is None for value in values):
+            raise ValueError("Report context timestamps must be timezone aware")
         return self
 
 
@@ -141,6 +173,7 @@ class BTCFiveMinuteReport(BaseModel):
     indicators: dict[str, str | None]
     levels: dict[str, str | None]
     source_provenance: tuple[SourceProvenance, ...]
+    context_items: tuple[ReportContextItem, ...] = ()
     horizon_coverage: dict[str, HorizonCoverage] = Field(default_factory=dict)
     optional_coverage: dict[str, str] = Field(default_factory=dict)
     required_failures: tuple[str, ...] = ()
@@ -777,6 +810,9 @@ class BTCReportService:
         }
         indicators = {
             "close": _fmt(_decimal(latest.close)) if latest else None,
+            "delta_volume_contracts_5m": (
+                _fmt(_decimal(latest.volume_contracts), 4) if latest else None
+            ),
             "rsi_14": _fmt(rsi),
             "ema_20": _fmt(ema20),
             "ema_50": _fmt(ema50),
@@ -1020,7 +1056,7 @@ class BTCReportService:
                 f"Price {price_change}; RVOL {rvol_change}; "
                 f"spot flow {spot_flow_change}; futures flow {futures_flow_change}; "
                 f"spot taker ratio {taker_ratio_change}; OI {oi_change}; "
-                f"4h MACD histogram {macd_change}."
+                f"5m MACD histogram {macd_change}."
             )
         bias_change = self.store.latest_btc_bias_change(close, short_bias)
         evidence = {
@@ -1117,6 +1153,26 @@ class BTCReportService:
                 )
             )
         provenance = tuple(provenance_rows)
+        context_items = tuple(
+            ReportContextItem(
+                source=row["source"],
+                venue=row["venue"],
+                instrument=row["instrument"],
+                metric=row["metric"],
+                value=str(row["value"]),
+                unit=row["unit"],
+                effective_at_utc=datetime.fromisoformat(row["effective_at_utc"]),
+                observed_at_utc=(
+                    datetime.fromisoformat(row["observed_at_utc"])
+                    if row.get("observed_at_utc")
+                    else None
+                ),
+                received_at_utc=datetime.fromisoformat(row["received_at_utc"]),
+                freshness=row["freshness"],
+                source_url=row.get("source_url", ""),
+            )
+            for row in eligible_context_rows[:32]
+        )
         context_summary = tuple(
             f"{row['source']} {row['metric']}={str(row['value'])[:180]} {row['unit']} "
             f"(effective {row['effective_at_utc']})"
@@ -1169,6 +1225,7 @@ class BTCReportService:
             indicators=indicators,
             levels=levels,
             source_provenance=provenance,
+            context_items=context_items,
             horizon_coverage=horizon_coverage,
             optional_coverage=optional_coverage,
             required_failures=tuple(required_failures),
@@ -1177,9 +1234,17 @@ class BTCReportService:
             sections=sections,
             rendered_text="\n\n".join(sections),
         )
-        parts = split_telegram_sections(
-            report.sections, maximum_length=self.settings.telegram_report_max_message_length
+        telegram = render_telegram_report(
+            report,
+            previous_report,
+            maximum_text_length=self.settings.telegram_report_max_message_length,
         )
+        if self.settings.telegram_report_delivery_format == "HTML_COMPATIBILITY":
+            payloads = telegram.fallback
+            fallback_payloads: tuple[TelegramDeliveryPayload, ...] = ()
+        else:
+            payloads = telegram.primary
+            fallback_payloads = telegram.fallback
         destination = (
             f"telegram:{self.settings.telegram_chat_id}"
             if self.settings.telegram_chat_id
@@ -1188,7 +1253,8 @@ class BTCReportService:
         return self.store.persist_btc_report(
             report,
             destination_id=destination,
-            parts=parts,
+            payloads=payloads,
+            fallback_payloads=fallback_payloads,
             delivery_enabled=(
                 self.settings.telegram_reports_enabled
                 and bool(self.settings.telegram_bot_token.get_secret_value())
@@ -1354,30 +1420,70 @@ class TelegramReceiptUnknown(RuntimeError):
     pass
 
 
+class TelegramFormatRejected(RuntimeError):
+    """Telegram definitively rejected the selected structured message format."""
+
+
 class TelegramTransport(Protocol):
-    async def send(self, *, token: str, chat_id: str, text: str) -> str: ...
+    async def send(
+        self,
+        *,
+        token: str,
+        chat_id: str,
+        payload: TelegramDeliveryPayload | None = None,
+        text: str | None = None,
+    ) -> str: ...
 
 
 class TelegramBotTransport:
     def __init__(self, client: httpx.AsyncClient | None = None):
         self.client = client
 
-    async def send(self, *, token: str, chat_id: str, text: str) -> str:
+    async def send(
+        self,
+        *,
+        token: str,
+        chat_id: str,
+        payload: TelegramDeliveryPayload | None = None,
+        text: str | None = None,
+    ) -> str:
+        if payload is None:
+            if text is None:
+                raise ValueError("Telegram payload is required")
+            payload = TelegramDeliveryPayload(
+                format_version="btc-telegram-plain-v1",
+                payload_type=TelegramPayloadType.PLAIN_TEXT_V1,
+                content=text,
+            )
+        method = "sendMessage"
+        body: dict[str, object] = {"chat_id": chat_id}
+        if payload.payload_type is TelegramPayloadType.RICH_BLOCKS_V1:
+            method = "sendRichMessage"
+            try:
+                rich_message = json.loads(payload.content)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Persisted Telegram rich payload is invalid JSON") from exc
+            if not isinstance(rich_message, dict):
+                raise ValueError("Persisted Telegram rich payload must be an object")
+            body["rich_message"] = rich_message
+        else:
+            body["text"] = payload.content
+            body["link_preview_options"] = {"is_disabled": True}
+            if payload.payload_type is TelegramPayloadType.HTML_V1:
+                body["parse_mode"] = "HTML"
         owned = self.client is None
         client = self.client or httpx.AsyncClient(timeout=10)
         try:
             response = await client.post(
-                f"{TELEGRAM_API}/bot{token}/sendMessage",
-                json={
-                    "chat_id": chat_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
+                f"{TELEGRAM_API}/bot{token}/{method}",
+                json=body,
             )
-        except httpx.TimeoutException as exc:
-            raise TelegramReceiptUnknown("Telegram request timed out after dispatch") from exc
-        except httpx.RequestError as exc:
+        except (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError) as exc:
             raise TelegramTransientError("Telegram connection failed") from exc
+        except httpx.RequestError as exc:
+            raise TelegramReceiptUnknown(
+                "Telegram request failed after dispatch may have started"
+            ) from exc
         finally:
             if owned:
                 await client.aclose()
@@ -1391,8 +1497,35 @@ class TelegramBotTransport:
             raise TelegramTransientError(
                 f"telegram_http_{response.status_code}", retry_after_seconds=retry_after
             )
+        if payload.payload_type is TelegramPayloadType.RICH_BLOCKS_V1 and response.status_code in {
+            400,
+            404,
+            405,
+        }:
+            try:
+                description = str(response.json().get("description", ""))
+            except (AttributeError, TypeError, ValueError):
+                description = response.text
+            normalized = description.casefold()
+            explicit_markers = (
+                "sendrichmessage",
+                "rich_message",
+                "rich message",
+                "rich block",
+                "method not found",
+                "method is not available",
+            )
+            if any(marker in normalized for marker in explicit_markers):
+                raise TelegramFormatRejected(
+                    f"telegram_rich_format_rejected_{response.status_code}"
+                )
         response.raise_for_status()
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise TelegramReceiptUnknown("Telegram success response was not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise TelegramReceiptUnknown("Telegram success response was not an object")
         if not payload.get("ok"):
             raise RuntimeError("telegram_rejected_message")
         message_id = payload.get("result", {}).get("message_id")
@@ -1407,14 +1540,33 @@ class FakeTelegramTransport:
     def __init__(self, outcomes: Sequence[str] = ("fixture-message",)):
         self.outcomes = list(outcomes)
         self.sent: list[str] = []
+        self.sent_payloads: list[TelegramDeliveryPayload] = []
 
-    async def send(self, *, token: str, chat_id: str, text: str) -> str:
-        self.sent.append(text)
+    async def send(
+        self,
+        *,
+        token: str,
+        chat_id: str,
+        payload: TelegramDeliveryPayload | None = None,
+        text: str | None = None,
+    ) -> str:
+        if payload is None:
+            if text is None:
+                raise ValueError("Telegram payload is required")
+            payload = TelegramDeliveryPayload(
+                format_version="btc-telegram-plain-v1",
+                payload_type=TelegramPayloadType.PLAIN_TEXT_V1,
+                content=text,
+            )
+        self.sent.append(payload.content)
+        self.sent_payloads.append(payload)
         outcome = self.outcomes.pop(0) if self.outcomes else "fixture-message"
         if outcome == "TRANSIENT":
             raise TelegramTransientError("fixture transient failure")
         if outcome == "UNKNOWN":
             raise TelegramReceiptUnknown("fixture ambiguous timeout")
+        if outcome == "FORMAT_REJECTED":
+            raise TelegramFormatRejected("fixture rich-format rejection")
         return outcome
 
 
@@ -1454,8 +1606,15 @@ class TelegramReportWorker:
             return True
         if not self.store.btc_part_can_send(part):
             return False
+        payload = TelegramDeliveryPayload(
+            format_version=part["format_version"],
+            payload_type=TelegramPayloadType(part["payload_type"]),
+            content=part["text"],
+        )
         try:
-            receipt = await self.transport.send(token=token, chat_id=chat, text=part["text"])
+            receipt = await self.transport.send(token=token, chat_id=chat, payload=payload)
+        except TelegramFormatRejected as exc:
+            self.store.activate_btc_report_fallback(part, now=current, error=type(exc).__name__)
         except TelegramReceiptUnknown as exc:
             self.store.finish_btc_report_part(
                 part, status="RECEIPT_UNKNOWN", now=current, error=type(exc).__name__
@@ -1585,10 +1744,17 @@ async def main() -> None:
         action="store_true",
         help="Render a labelled synthetic fixture in an isolated temporary database",
     )
+    parser.add_argument(
+        "--telegram-preview",
+        action="store_true",
+        help="With --fixture-preview, print exact rich JSON and HTML fallback without sending",
+    )
     parser.add_argument("--collect-public-delta", action="store_true")
     parser.add_argument("--scheduled-close", help="ISO-8601 UTC close for deterministic replay")
     parser.add_argument("--mode", choices=[item.value for item in BTCReportMode], default="REPLAY")
     args = parser.parse_args()
+    if args.telegram_preview and not args.fixture_preview:
+        parser.error("--telegram-preview requires --fixture-preview")
     settings = Settings()
     if args.fixture_preview:
         close = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
@@ -1627,6 +1793,40 @@ async def main() -> None:
                     )
                 return rows
 
+            def seed_current_delta_core(slot_close: datetime) -> None:
+                event_time = slot_close - timedelta(seconds=1)
+                micros = int(event_time.timestamp() * 1_000_000)
+                trade, _ = parse_trade_message(
+                    {
+                        "type": "trades",
+                        "sy": "BTCUSD",
+                        "p": "60000",
+                        "s": "1",
+                        "r": "t",
+                        "t": micros,
+                        "ts": micros + 100,
+                    },
+                    received_at=slot_close + timedelta(seconds=1),
+                )
+                fixture_store.append_raw_event(trade)
+                asks = [["60010", "2"]]
+                bids = [["59990", "3"]]
+                checksum = zlib.crc32(b"60010:2|59990:3") & 0xFFFFFFFF
+                book = parse_book_message(
+                    {
+                        "type": "ob_updates",
+                        "action": "snapshot",
+                        "sy": "BTCUSD",
+                        "a": asks,
+                        "b": bids,
+                        "seq": int(slot_close.timestamp()),
+                        "cs": checksum,
+                        "ts": micros,
+                    },
+                    received_at=slot_close + timedelta(seconds=1),
+                )
+                fixture_store.append_raw_event(book)
+
             initial_5m = fixture_candles("5m", 320, close, close + timedelta(seconds=2))
             fixture_store.journal_rest_candles(
                 source="OFFLINE_FIXTURE_NOT_LIVE",
@@ -1637,6 +1837,7 @@ async def main() -> None:
                 response_available_at=close + timedelta(seconds=2),
                 candles=initial_5m,
             )
+            seed_current_delta_core(close)
             before = BTCReportService(fixture_store, fixture_settings).generate(
                 close,
                 generated_at=close + timedelta(seconds=5),
@@ -1655,6 +1856,12 @@ async def main() -> None:
                 response_available_at=backfill_available,
                 candles=hourly,
             )
+            fixture_store.record_source_status(
+                "delta_btc_hourly:BTCUSD",
+                "AVAILABLE",
+                "offline fixture hourly history complete",
+                occurred_at=backfill_available,
+            )
             next_close = close + timedelta(minutes=5)
             next_5m = fixture_candles("5m", 1, next_close, next_close + timedelta(seconds=2))
             fixture_store.journal_rest_candles(
@@ -1666,12 +1873,34 @@ async def main() -> None:
                 response_available_at=next_close + timedelta(seconds=2),
                 candles=next_5m,
             )
+            seed_current_delta_core(next_close)
             after = BTCReportService(fixture_store, fixture_settings).generate(
                 next_close,
                 generated_at=next_close + timedelta(seconds=5),
                 mode=BTCReportMode.REPLAY,
                 revision="offline-fixture-after-hourly-v2",
             )
+            if args.telegram_preview:
+                if hasattr(sys.stdout, "reconfigure"):
+                    sys.stdout.reconfigure(encoding="utf-8")
+                for label, report, previous in (
+                    ("DEGRADED", before, None),
+                    ("HEALTHY", after, before),
+                ):
+                    rendered = render_telegram_report(
+                        report,
+                        previous,
+                        maximum_text_length=settings.telegram_report_max_message_length,
+                    )
+                    print(f"=== {label} TELEGRAM RICH JSON ===")
+                    print(rendered.primary[0].content)
+                    for index, part in enumerate(rendered.fallback, 1):
+                        print(
+                            f"\n=== {label} TELEGRAM HTML FALLBACK "
+                            f"{index}/{len(rendered.fallback)} ==="
+                        )
+                        print(part.content)
+                return
             print("=== OFFLINE FIXTURE BEFORE HOURLY BACKFILL ===")
             print(before.rendered_text)
             print("\n=== OFFLINE FIXTURE AFTER HOURLY BACKFILL ===")
