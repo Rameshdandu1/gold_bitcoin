@@ -15,9 +15,19 @@ Marketaux and FRED observations are independently gated and retain venue, instru
 window, effective/observed/receipt times and coverage. Missing providers produce explicit
 unavailable evidence; the publication never waits on a paid or optional provider.
 
+The live market worker now has sole continuous ownership of BTC one-hour history. It repairs a
+12-day default window at startup, fetches only missing intervals on restart, and refreshes after
+each completed UTC hour with bounded retry/backoff. The five-minute publisher performs no slow
+HTTP work. Reports require 50 continuous current one-hour bars for the 1–4h rule and 50 complete
+UTC-aligned four-hour bars for the 4–24h rule. They expose counts, latest eligible close, factual
+fetch attempt/success times and safe missing/stale/gap/failure/late-arrival reasons. Core quality is
+computed only from required Delta candles, executed trades and a validated book; calibration and
+disabled optional sources are displayed separately and cannot make `FRESH` unreachable.
+
 Authenticated APIs expose latest/history/delivery/status, and the operator UI includes a BTC
 Reports view. Telegram is disabled by default, independent of Slack, splits only at section
-boundaries, persists message IDs, honors provider `retry_after`, and quarantines ambiguous
+boundaries, truncates an oversized section only in its delivery copy while keeping the complete
+dashboard report, persists message IDs, honors provider `retry_after`, and quarantines ambiguous
 timeouts as `RECEIPT_UNKNOWN`. No real message or provider request was made during offline
 implementation. See the [report contract and Windows runbook](docs/BTC_FIVE_MINUTE_REPORT.md) and
 the [verification record](docs/audits/btc-five-minute-report-verification.md).
@@ -203,6 +213,9 @@ python -m marketintel.worker
 ```
 
 The worker polls REST closed candles and durably records validated public trade/order-book events.
+It also owns BTC one-hour startup backfill, gap repair and completed-hour refresh. The separate BTC
+report process reads that same `DATABASE_PATH`; it does not collect hourly history. Both processes
+must run for continuously warmed live higher-timeframe reports.
 Stored executed trades can be replayed deterministically into finalized candles; they do not
 reconstruct events from before collection began. Missing/invalid Gold instruments produce
 `UNAVAILABLE`/`PARTIAL`, not a substitute symbol or fake signal. With `AI_ENABLED=true`, a candidate
