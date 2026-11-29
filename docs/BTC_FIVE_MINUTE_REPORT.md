@@ -20,6 +20,9 @@ not change the six engines, Gold processing, dual-review gates, Slack alerts or 
   rows; it does not send reconstructed reports as live.
 - The immediately preceding scheduled report is the comparison baseline. A first report and a
   missing prior slot are different states. A late observation cannot rewrite an issued report.
+- The live market worker, not this publisher, owns BTC one-hour collection. It repairs a 12-day
+  default UTC-hour grid at startup, fetches only missing ranges, and refreshes completed hours with
+  bounded retry/backoff. Run both processes against the same `DATABASE_PATH` for live operation.
 
 Migration `0008_btc_five_minute_reports` adds the immutable reports and context journal, schedule
 status, durable delivery records and per-part acknowledgment state.
@@ -41,6 +44,13 @@ the preceding 20 equal-length bars; the current bar is excluded from its denomin
 bars are complete UTC-aligned resamples of factually available one-hour bars. The mirrored slow
 rule requires EMA order plus confirmed HH/HL or LH/LL structure. Missing required data is
 `UNAVAILABLE`; mixed verified evidence is `NEUTRAL`.
+
+The 1–4h rule requires at least 50 current, continuous eligible one-hour bars. The 4–24h rule
+requires at least 50 current, continuous four-hour bars, each built from four complete UTC-aligned
+one-hour bars. The report stores actual/required counts, latest eligible close, factual last fetch
+attempt/success and the supported state: missing, warming, stale, gapped, failed or after-cutoff.
+Core `source_quality` uses only required Delta candles, executed-trade evidence and the validated
+book. The uncalibrated notice is an advisory; optional providers have an independent coverage map.
 
 Delta execution flow shows the exact five-minute interval plus last-500 and last-5,000 execution
 windows and their actual elapsed seconds. Binance kline flow is:
@@ -105,6 +115,18 @@ $env:TELEGRAM_REPORTS_ENABLED = "false"  # dashboard/history only first
 .\.venv\Scripts\python.exe -m marketintel.btc_reports
 ```
 
+In a separate PowerShell window, start the one-hour owner. It also runs all six quantitative
+engines and public WebSocket ingestion:
+
+```powershell
+$env:LIVE_INGESTION_ENABLED = "true"
+$env:BTC_HOURLY_LOOKBACK_DAYS = "12"
+$env:BTC_HOURLY_RETRY_ATTEMPTS = "3"
+$env:BTC_HOURLY_RETRY_BASE_SECONDS = "1"
+$env:BTC_HOURLY_REFRESH_DELAY_SECONDS = "10"
+.\.venv\Scripts\python.exe -m marketintel.worker
+```
+
 Enable real Telegram only after a separately authorized destination check:
 
 ```powershell
@@ -132,39 +154,38 @@ Invoke-RestMethod http://127.0.0.1:8000/api/reports/btc/status -Headers $headers
 After a restart, inspect `slots.MISSED`, queue depth and any `RECEIPT_UNKNOWN` part before taking
 manual action. Do not reset an uncertain receipt to pending without checking the destination.
 
-## Labelled fixture-rendered sample
+## Labelled fixture-rendered before/after excerpts
 
-The exact `--fixture-preview` output begins as follows; every number comes from
-`OFFLINE_FIXTURE_NOT_LIVE`, not a live exchange:
+The `--fixture-preview` command renders two immutable synthetic slots. Every number comes from
+`OFFLINE_FIXTURE_NOT_LIVE`, not a live exchange. Before hourly backfill:
 
 ```text
+=== OFFLINE FIXTURE BEFORE HOURLY BACKFILL ===
 1. ASSESSMENT
-2026-11-28 15:30:00 IST | no prior -> NEUTRAL | WAIT. last verified bias change unavailable.
-4-24h=NEUTRAL; 1-4h=NEUTRAL; quality=INCOMPLETE; agreement=Timeframe rules do not align;
-no directional posture is published.
+2026-11-28 15:30:00 IST | no prior -> NEUTRAL | UNAVAILABLE.
+4-24h=UNAVAILABLE unavailable · 0/50 complete four-hour candles · missing hourly history;
+1-4h=UNAVAILABLE unavailable · 0/50 closed hourly candles · missing history;
+quality=INCOMPLETE.
 
 2. LATEST DATA
 Delta India BTCUSD close=60959.00 USD/BTC; returns 1h/4h/24h=0.059/0.237/1.438%;
-RSI(14)=100.00; EMA20=60930.50; EMA50=60885.50; MACD histogram=0.0000;
-ATR(14)=7.00; 4h ATR(14)=16.00; RVOL=1.001. Delta flow and validated book unavailable.
-
-3. CHANGES VS PRIOR
-No prior scheduled report is available.
-
-4. INTERPRETATION
-Timeframe rules do not align; no directional posture is published. No candidate confirmation,
-probability or execution instruction is implied.
-
-5. KEY LEVELS
-Session open=60599.00; high=60961.00; low=60597.00; previous close=60599.00;
-20-bar swing=60897.00..60961.00.
-
-6. INSTITUTIONAL / MACRO / NEWS
-No entitled macro/news observations are available at this boundary.
-
-7. CONCLUSION / POSTURE
-WAIT - deterministic, uncalibrated research observation only. Automatic trading is absent.
+ATR(14)=7.00; 4h ATR(14)=unavailable; RVOL=1.001.
 ```
 
-The command prints the complete message, including every explicit unavailable-source reason.
+After the late hourly backfill, only the following five-minute slot uses it:
+
+```text
+=== OFFLINE FIXTURE AFTER HOURLY BACKFILL ===
+1. ASSESSMENT
+2026-11-28 15:35:00 IST | NEUTRAL -> BEARISH | WAIT.
+4-24h=NEUTRAL; 1-4h=NEUTRAL; quality=INCOMPLETE.
+
+2. LATEST DATA
+4h ATR(14)=16.00; hourly evidence=240 closed 1h candles; 59 complete 4h candles.
+```
+
+The remaining sections still state that fixture trade flow and book evidence are unavailable, so
+overall core quality correctly remains `INCOMPLETE`; higher-horizon availability alone is not
+mislabelled as complete Delta quality. The command prints both complete messages and all explicit
+unavailable-source reasons.
 Synthetic fixtures do not demonstrate live delivery, latency, forecast accuracy or profitability.

@@ -490,6 +490,7 @@ async def test_periodic_discovery_keeps_collectors_when_symbols_are_unchanged(mo
     discovery_calls = 0
     poller_starts = 0
     streamer_starts = 0
+    hourly_starts = 0
 
     class FakeSettings:
         live_ingestion_enabled = True
@@ -537,11 +538,17 @@ async def test_periodic_discovery_keeps_collectors_when_symbols_are_unchanged(mo
         streamer_starts += 1
         await asyncio.Event().wait()
 
+    async def fake_hourly(*_args):
+        nonlocal hourly_starts
+        hourly_starts += 1
+        await asyncio.Event().wait()
+
     monkeypatch.setattr("marketintel.worker.Settings", FakeSettings)
     monkeypatch.setattr("marketintel.worker.Store", FakeStore)
     monkeypatch.setattr("marketintel.worker.DeltaREST", FakeREST)
     monkeypatch.setattr("marketintel.worker.poll_closed_candles", fake_poller)
     monkeypatch.setattr("marketintel.worker.public_market_stream", fake_streamer)
+    monkeypatch.setattr("marketintel.worker.maintain_btc_hourly_history", fake_hourly)
 
     with pytest.raises(asyncio.CancelledError):
         await worker_main()
@@ -549,6 +556,7 @@ async def test_periodic_discovery_keeps_collectors_when_symbols_are_unchanged(mo
     assert discovery_calls == 3
     assert poller_starts == 1
     assert streamer_starts == 1
+    assert hourly_starts == 1
 
 
 def test_r6_discovery_cache_expires_and_recovers_after_fresh_verification(tmp_path):

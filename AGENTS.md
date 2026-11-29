@@ -28,6 +28,11 @@ Before coding: inspect `git status`, create/identify a task branch, reproduce th
   failure must degrade only dependent fields; never delay or rewrite the original publication.
   Reconstructed outage slots remain `MISSED`/backfill and must not be sent as live. Telegram report
   delivery is independent of Slack/candidate eligibility and stays disabled by default.
+- The running market worker is the sole continuous owner of Delta BTC one-hour history. It repairs
+  the configured lookback and refreshes completed UTC hours outside the five-minute publication
+  path. Reports may use only bars closed by market cutoff and available by publication cutoff;
+  complete four-hour bars require four contiguous UTC-aligned one-hour bars. Calibration and
+  optional-source notes must not downgrade otherwise complete core Delta evidence.
 - Stream reconnect: exponential jitter backoff, rate-limit handling, re-subscribe, snapshot restore and sequence/checksum validation where provided. A broken/missing order-book sequence invalidates the book until resynchronization. Do not silently serve it as fresh.
 - Keep WebSocket receive/validation independent from disk latency: persist raw events through a bounded ordered queue and transactional batches. Queue exhaustion is a collector fault that must invalidate/restart the stream; never drop frames or widen freshness limits to hide backpressure.
 - Candle reconciliation may resume only from a complete clock-aligned interval after the latest reconnect. Earlier disconnected coverage remains unavailable; compare the healthy suffix with REST and retain explicit `WAIT`/`INVALID` reasons.

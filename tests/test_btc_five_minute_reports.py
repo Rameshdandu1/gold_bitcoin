@@ -376,6 +376,13 @@ def test_split_only_on_section_boundaries_and_seven_day_schedule_unique():
     assert len(slots) == 2016
 
 
+def test_telegram_truncation_reserves_numbered_part_header():
+    parts = split_telegram_sections(("A" * 2000, "B" * 2000), maximum_length=256)
+    assert len(parts) == 2
+    assert all(len(part) <= 256 for part in parts)
+    assert all("complete report remains in dashboard" in part for part in parts)
+
+
 @pytest.mark.asyncio
 async def test_seven_day_recovery_accounts_for_2016_slots_without_phone_flood(tmp_path):
     settings = _settings(tmp_path)

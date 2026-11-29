@@ -2,6 +2,21 @@
 
 ## BTC five-minute reporting slice (2026-11-28)
 
+### Hourly evidence/data-quality correction (2026-11-29)
+
+- [x] Reproduce the 515 closed 5m / zero 1h symptom and the quality-note regression before fixes.
+- [x] Give the live market worker sole continuous ownership of BTC 1h startup repair, missing-range
+  fetch and completed-hour refresh, with bounded pagination, retries and restart deduplication.
+- [x] Require current continuous 50-bar 1h evidence and 50 complete UTC-aligned 4h bars; exclude
+  late and still-open evidence without rewriting immutable reports.
+- [x] Separate core required failures, calibration advisories and optional-provider coverage so a
+  complete current Delta core can be `FRESH` while optional providers remain disabled.
+- [x] Expose horizon counts, latest eligible close, fetch attempt/success and supported reasons in
+  the persisted report, Telegram rendering, authenticated API and BTC Reports page.
+- [x] Add fake-transport/store/worker/restart/late-backfill tests and a two-state offline preview.
+- [ ] Run a destination-host live hourly boundary/restart soak; no exchange or Telegram call is
+  performed by the offline acceptance suite.
+
 - [x] Immutable UTC five-minute reports with IST display, five-second grace, evidence/publication
   cutoffs, schema/rule versions, exact previous-slot comparison and separate replay/revision modes.
 - [x] Atomic report plus ordered multipart delivery intent, concurrent/restart idempotency,

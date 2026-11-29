@@ -4,6 +4,35 @@ All notable changes to this project are documented in this file.
 
 The project uses four-part release versions for shipped milestones.
 
+## [0.6.3.0] - 2026-11-29
+
+### Added
+
+- Continuously repair and refresh Delta BTC one-hour history in the market worker without delaying
+  five-minute report publication.
+- Show factual 1h/4h counts, eligibility states, latest closes and fetch clocks in immutable reports,
+  Telegram text, authenticated APIs and the operator dashboard.
+
+### Changed
+
+- Separate required Delta failures, uncalibrated advisories and optional-provider coverage so a
+  complete current core can be `FRESH` while optional integrations remain disabled.
+- Bound optional context rendered into Telegram sections while preserving the complete immutable
+  evidence payload.
+
+### Fixed
+
+- Reject stale, gapped, incomplete, late and post-close higher-timeframe or order-book evidence
+  without rewriting an earlier report.
+- Preserve distinct fetch-attempt and fetch-success clocks and prevent old optional observations
+  from masking a later provider failure or access denial.
+
+### Evidence and safety
+
+- Pass 320 offline Python tests, Ruff lint/format, compilation, frontend typecheck/build and two
+  browser tests. Fixtures and fake transports do not establish live performance or connectivity.
+- Keep trading disabled; no paid AI request, exchange request, Telegram send or deployment ran.
+
 ## Unreleased — Phase 6 contract corrections
 
 - Atomically persist each candidate with its deterministic rules arm and explicitly reject obsolete

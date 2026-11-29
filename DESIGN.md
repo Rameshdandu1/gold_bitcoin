@@ -2,6 +2,27 @@
 
 ## 2026-11-28 BTC five-minute publication architecture
 
+### 2026-11-29 hourly evidence and quality correction
+
+`marketintel.worker` is the single running owner of Delta BTC one-hour history. Its independent
+`maintain_btc_hourly_history` task compares the configured 12-day UTC-hour grid with immutable REST
+observations, coalesces missing ranges, uses the existing public endpoint/page bound and journals
+validated responses. A current store performs no HTTP request; a gap or newly completed hour is
+fetched with bounded exponential retry. This task is separate from both the five-minute publisher
+and the detector poll loop, so a delayed REST response cannot delay a scheduled report.
+
+At publication, `BTCReportService` reads only observations available by the immutable publication
+cutoff and excludes candles not closed by market cutoff. The hourly rule requires a current,
+continuous 50-bar suffix. Four-hour rows are derived only from complete four-row UTC-aligned
+buckets and likewise require a current, continuous 50-bar suffix. Later backfill can explain an
+`AFTER_CUTOFF` diagnostic and support a later slot but cannot change an existing original.
+
+Quality has three distinct channels: `required_failures` controls core Delta quality;
+`advisories` carries the uncalibrated-observation notice; and `optional_coverage` reports disabled,
+missing-credential, access-denied, failed, stale or no-eligible-observation states. Generation,
+Telegram delivery and market-data quality remain separate persisted facts. Old saved report JSON
+remains readable because all new coverage fields have defaults.
+
 `BTCReportScheduler` is a separate observation path, not part of candidate admission or consensus.
 At each UTC-aligned close plus configurable grace it reads only evidence whose event/effective and
 receipt/availability clocks fit the immutable publication boundary. `BTCReportService` calculates

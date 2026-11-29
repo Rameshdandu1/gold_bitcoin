@@ -209,6 +209,29 @@ $env:TELEGRAM_REPORTS_ENABLED = "false"
 .\.venv\Scripts\python.exe -m marketintel.btc_reports
 ```
 
+The separate market worker must also run with the same working directory, `.env` and
+`DATABASE_PATH`. It is the only continuous owner of Delta BTC hourly history; the report worker
+never performs slow hourly REST collection:
+
+```powershell
+$env:LIVE_INGESTION_ENABLED = "true"
+$env:BTC_HOURLY_LOOKBACK_DAYS = "12"
+.\.venv\Scripts\python.exe -m marketintel.worker
+```
+
+After startup and after the next completed UTC hour, verify source state and the next immutable
+report from the authenticated API. `last_fetch_attempt_utc` can be absent when stored history was
+already complete and no HTTP fetch was needed.
+
+```powershell
+$latest = Invoke-RestMethod http://127.0.0.1:8000/api/reports/btc/latest -Headers $headers
+$latest.horizon_coverage.'1h' | Format-List
+$latest.horizon_coverage.'4h' | Format-List
+Invoke-RestMethod http://127.0.0.1:8000/api/health -Headers $headers |
+  Select-Object -ExpandProperty source_health |
+  Where-Object source -Like 'delta_btc_hourly*'
+```
+
 For Task Scheduler, use the same restricted service identity, repository working directory and
 `.env` protection as the API/market worker. The action is:
 

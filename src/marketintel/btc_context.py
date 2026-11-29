@@ -294,10 +294,17 @@ class BTCContextCollector:
                 try:
                     rows = await adapter(client, cutoff=cutoff)
                 except (httpx.HTTPError, CoinGlassError, ValueError, KeyError) as exc:
+                    denied = isinstance(
+                        exc, httpx.HTTPStatusError
+                    ) and exc.response.status_code in {401, 403}
                     self.store.record_source_status(
                         f"btc_context:{source}",
-                        "UNAVAILABLE",
-                        f"Bounded public context poll failed: {type(exc).__name__}",
+                        "ACCESS_DENIED" if denied else "UNAVAILABLE",
+                        (
+                            "Provider access denied"
+                            if denied
+                            else f"Bounded public context poll failed: {type(exc).__name__}"
+                        ),
                     )
                     continue
                 output.extend(rows)

@@ -743,25 +743,40 @@ class Store:
             for row in rows
         ]
 
-    def book_replay_events(self, *, symbol: str, through: datetime) -> list[RawMarketEvent]:
-        """Load the last persisted snapshot and every received update that follows it."""
+    def book_replay_events(
+        self,
+        *,
+        symbol: str,
+        through: datetime,
+        event_through: datetime | None = None,
+    ) -> list[RawMarketEvent]:
+        """Load a replay bounded independently by exchange-event and receipt clocks."""
         if through.tzinfo is None or through.utcoffset() is None:
             raise ValueError("through must be timezone aware")
+        event_cutoff = event_through or through
+        if event_cutoff.tzinfo is None or event_cutoff.utcoffset() is None:
+            raise ValueError("event_through must be timezone aware")
         with self._conn() as conn:
             row = conn.execute(
                 """
                 SELECT received_at_utc FROM raw_market_events
                 WHERE symbol=? AND channel='ob_updates' AND received_at_utc<=?
+                  AND event_time_utc<=?
                   AND json_extract(payload, '$.action')='snapshot'
                 ORDER BY received_at_utc DESC, event_id DESC LIMIT 1
                 """,
-                (symbol, through.astimezone(UTC).isoformat()),
+                (
+                    symbol,
+                    through.astimezone(UTC).isoformat(),
+                    event_cutoff.astimezone(UTC).isoformat(),
+                ),
             ).fetchone()
         if row is None:
             return []
         return self.raw_events(
             symbol=symbol,
             channels=("ob_updates",),
+            end=event_cutoff + timedelta(microseconds=1),
             received_start=datetime.fromisoformat(row[0]),
             received_end=through,
         )
@@ -1003,7 +1018,7 @@ class Store:
             rows = conn.execute(
                 "SELECT payload FROM rest_candle_observations "
                 "WHERE symbol=? AND resolution=? AND response_available_at_utc<=? "
-                "ORDER BY response_available_at_utc DESC, observation_id DESC LIMIT 16",
+                "ORDER BY response_available_at_utc DESC, observation_id DESC LIMIT 512",
                 (symbol, resolution, through.astimezone(UTC).isoformat()),
             ).fetchall()
         minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(resolution)
@@ -1024,6 +1039,82 @@ class Store:
             if len(by_open) >= bounded_limit:
                 break
         return sorted(by_open.values(), key=lambda candle: candle.open_time)[-bounded_limit:]
+
+    def source_health_as_of(self, source: str, *, through: datetime) -> dict | None:
+        """Reconstruct safe source status at a point-in-time publication boundary."""
+        if through.tzinfo is None or through.utcoffset() is None:
+            raise ValueError("through must be timezone aware")
+        boundary = through.astimezone(UTC).isoformat()
+        with self._conn() as conn:
+            latest = conn.execute(
+                "SELECT occurred_at_utc, state, detail FROM source_status_events "
+                "WHERE source=? AND occurred_at_utc<=? "
+                "ORDER BY occurred_at_utc DESC, rowid DESC LIMIT 1",
+                (source, boundary),
+            ).fetchone()
+            success = conn.execute(
+                "SELECT occurred_at_utc FROM source_status_events "
+                "WHERE source=? AND occurred_at_utc<=? "
+                "AND state IN ('AVAILABLE', 'VALID', 'CONNECTED') "
+                "ORDER BY occurred_at_utc DESC, rowid DESC LIMIT 1",
+                (source, boundary),
+            ).fetchone()
+            attempt = conn.execute(
+                "SELECT occurred_at_utc FROM source_status_events "
+                "WHERE source=? AND occurred_at_utc<=? AND state='FETCHING' "
+                "ORDER BY occurred_at_utc DESC, rowid DESC LIMIT 1",
+                (source, boundary),
+            ).fetchone()
+        if latest is None:
+            return None
+        return {
+            "source": source,
+            "heartbeat_at_utc": latest[0],
+            "last_attempt_at_utc": attempt[0] if attempt else None,
+            "last_success_at_utc": success[0] if success else None,
+            "state": latest[1],
+            "detail": latest[2],
+        }
+
+    def rest_candle_arrived_after(
+        self,
+        *,
+        symbol: str,
+        resolution: str,
+        publication_cutoff: datetime,
+        observed_through: datetime,
+        eligible_through: datetime,
+    ) -> bool:
+        """Return factual evidence that an eligible bar arrived after a report cutoff."""
+        for value, name in (
+            (publication_cutoff, "publication_cutoff"),
+            (observed_through, "observed_through"),
+            (eligible_through, "eligible_through"),
+        ):
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"{name} must be timezone aware")
+        minutes = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(resolution)
+        if minutes is None:
+            raise ValueError("Unsupported candle resolution")
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM rest_candle_observations "
+                "WHERE symbol=? AND resolution=? AND response_available_at_utc>? "
+                "AND response_available_at_utc<=? "
+                "ORDER BY response_available_at_utc, observation_id LIMIT 512",
+                (
+                    symbol,
+                    resolution,
+                    publication_cutoff.astimezone(UTC).isoformat(),
+                    observed_through.astimezone(UTC).isoformat(),
+                ),
+            ).fetchall()
+        for (payload,) in rows:
+            for raw in json.loads(payload):
+                candle = Candle.model_validate(raw)
+                if candle.open_time + timedelta(minutes=minutes) <= eligible_through:
+                    return True
+        return False
 
     def candidate_trade_events(
         self, candidate: Candidate, *, through: datetime
