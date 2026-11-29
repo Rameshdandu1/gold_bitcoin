@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     alert_max_attempts: int = Field(default=3, ge=1, le=10)
     alert_lease_seconds: int = Field(default=30, ge=5, le=300)
     btc_report_grace_seconds: int = Field(default=5, ge=0, le=60)
+    btc_hourly_lookback_days: int = Field(default=12, ge=9, le=90)
+    btc_hourly_retry_attempts: int = Field(default=3, ge=1, le=8)
+    btc_hourly_retry_base_seconds: float = Field(default=1, ge=0.1, le=60)
+    btc_hourly_refresh_delay_seconds: int = Field(default=10, ge=0, le=300)
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = ""
     telegram_report_max_attempts: int = Field(default=3, ge=1, le=10)

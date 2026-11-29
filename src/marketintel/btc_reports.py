@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 REPORT_SCHEMA_VERSION = "1"
-REPORT_RULES_VERSION = "btc-5m-v1"
+REPORT_RULES_VERSION = "btc-5m-v2"
 TELEGRAM_API = "https://api.telegram.org"
 
 
@@ -78,6 +78,39 @@ class SourceProvenance(BaseModel):
         return self
 
 
+class HorizonCoverage(BaseModel):
+    """Point-in-time eligibility evidence for a derived report horizon."""
+
+    model_config = ConfigDict(frozen=True)
+
+    state: Literal[
+        "FRESH",
+        "WARMING_UP",
+        "MISSING",
+        "STALE",
+        "GAPPED",
+        "FAILED",
+        "AFTER_CUTOFF",
+    ]
+    actual_count: int = Field(ge=0)
+    required_count: int = Field(default=50, ge=1)
+    latest_eligible_close_utc: datetime | None = None
+    last_fetch_attempt_utc: datetime | None = None
+    last_fetch_success_utc: datetime | None = None
+    reason: str
+
+    @model_validator(mode="after")
+    def aware_timestamps(self) -> HorizonCoverage:
+        for value in (
+            self.latest_eligible_close_utc,
+            self.last_fetch_attempt_utc,
+            self.last_fetch_success_utc,
+        ):
+            if value is not None and value.utcoffset() is None:
+                raise ValueError("Horizon coverage timestamps must be timezone aware")
+        return self
+
+
 class BTCFiveMinuteReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -108,6 +141,10 @@ class BTCFiveMinuteReport(BaseModel):
     indicators: dict[str, str | None]
     levels: dict[str, str | None]
     source_provenance: tuple[SourceProvenance, ...]
+    horizon_coverage: dict[str, HorizonCoverage] = Field(default_factory=dict)
+    optional_coverage: dict[str, str] = Field(default_factory=dict)
+    required_failures: tuple[str, ...] = ()
+    advisories: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     sections: tuple[str, ...]
     rendered_text: str
@@ -281,19 +318,132 @@ def _structured_bias(candles: Sequence[Candle]) -> str:
     return "NEUTRAL"
 
 
+def _continuous_suffix(candles: Sequence[Candle], *, minutes: int) -> list[Candle]:
+    ordered = sorted(candles, key=lambda row: row.open_time)
+    if not ordered:
+        return []
+    start = len(ordered) - 1
+    interval = timedelta(minutes=minutes)
+    while start > 0 and ordered[start].open_time - ordered[start - 1].open_time == interval:
+        start -= 1
+    return ordered[start:]
+
+
+def _horizon_coverage(
+    candles: Sequence[Candle],
+    *,
+    minutes: int,
+    expected_latest_close: datetime,
+    health: dict | None,
+    fetch_health: dict | None,
+    arrived_after_cutoff: bool,
+    empty_reason: str,
+) -> HorizonCoverage:
+    ordered = sorted(candles, key=lambda row: row.open_time)
+    latest_close = ordered[-1].open_time + timedelta(minutes=minutes) if ordered else None
+    attempt = (
+        datetime.fromisoformat(fetch_health["last_attempt_at_utc"])
+        if fetch_health and fetch_health.get("last_attempt_at_utc")
+        else None
+    )
+    success = (
+        datetime.fromisoformat(fetch_health["last_success_at_utc"])
+        if fetch_health and fetch_health.get("last_success_at_utc")
+        else None
+    )
+    common = {
+        "actual_count": len(ordered),
+        "required_count": 50,
+        "latest_eligible_close_utc": latest_close,
+        "last_fetch_attempt_utc": attempt,
+        "last_fetch_success_utc": success,
+    }
+    if not ordered:
+        if arrived_after_cutoff:
+            return HorizonCoverage(
+                state="AFTER_CUTOFF", reason="data arrived after cutoff", **common
+            )
+        if health and health.get("state") == "UNAVAILABLE":
+            return HorizonCoverage(state="FAILED", reason="failed request", **common)
+        return HorizonCoverage(state="MISSING", reason=empty_reason, **common)
+    if latest_close is None or latest_close < expected_latest_close:
+        if arrived_after_cutoff:
+            return HorizonCoverage(
+                state="AFTER_CUTOFF", reason="data arrived after cutoff", **common
+            )
+        return HorizonCoverage(
+            state="STALE",
+            reason=(
+                "stale tail; latest eligible close "
+                f"{latest_close.astimezone(UTC).isoformat() if latest_close else 'unavailable'}"
+            ),
+            **common,
+        )
+    relevant = ordered[-min(50, len(ordered)) :]
+    interval = timedelta(minutes=minutes)
+    if any(
+        current.open_time - previous.open_time != interval
+        for previous, current in zip(relevant, relevant[1:], strict=False)
+    ):
+        return HorizonCoverage(state="GAPPED", reason="internal gap in required window", **common)
+    if len(ordered) < 50:
+        return HorizonCoverage(
+            state="WARMING_UP",
+            reason=f"warming up; {len(ordered)}/50 eligible candles",
+            **common,
+        )
+    return HorizonCoverage(state="FRESH", reason="complete and current", **common)
+
+
+def _optional_source_state(
+    *,
+    enabled: bool,
+    credential_present: bool,
+    observation_sources: set[str],
+    accepted_sources: set[str],
+    health: dict | None,
+) -> str:
+    if not enabled:
+        return "DISABLED"
+    if not credential_present:
+        return "MISSING_CREDENTIALS"
+    if observation_sources & accepted_sources:
+        return "AVAILABLE"
+    if health is not None:
+        detail = str(health.get("detail", "")).lower()
+        if health.get("state") == "ACCESS_DENIED":
+            return "ACCESS_DENIED"
+        if "403" in detail or "401" in detail or "access" in detail or "entitle" in detail:
+            return "ACCESS_DENIED"
+        if health.get("state") == "UNAVAILABLE":
+            return "FAILED"
+        if health.get("state") == "STALE":
+            return "STALE"
+    return "NO_ELIGIBLE_OBSERVATION"
+
+
 def split_telegram_sections(
     sections: Sequence[str], *, maximum_length: int = 3900
 ) -> tuple[str, ...]:
     """Pack whole report sections into bounded plain-text Telegram messages."""
     if maximum_length < 256:
         raise ValueError("maximum_length is too small for a readable report")
+    truncation_notice = "\n[Section truncated for Telegram; complete report remains in dashboard.]"
+    header_reserve = len("BTC 5-minute report (9999/9999)\n")
+    payload_limit = maximum_length - header_reserve
     parts: list[str] = []
     current = ""
-    for section in sections:
-        if len(section) > maximum_length:
-            raise ValueError("A report section exceeds the Telegram message bound")
+    for original in sections:
+        section = original
+        if len(section) > payload_limit:
+            available = payload_limit - len(truncation_notice)
+            prefix = section[:available]
+            boundary = max(prefix.rfind("\n"), prefix.rfind(" "))
+            if boundary >= available // 2:
+                prefix = prefix[:boundary]
+            section = prefix.rstrip() + truncation_notice
         candidate = section if not current else current + "\n\n" + section
-        if len(candidate) <= maximum_length:
+        if len(candidate) <= payload_limit:
             current = candidate
         else:
             parts.append(current)
@@ -446,26 +596,79 @@ class BTCReportService:
         flow_500 = _trade_flow(tail_trades, 500)
         flow_5000 = _trade_flow(tail_trades, 5000)
         book_events = self.store.book_replay_events(
-            symbol=self.settings.btc_symbol, through=publication_cutoff
+            symbol=self.settings.btc_symbol,
+            through=publication_cutoff,
+            event_through=close,
         )
         try:
             book = replay_order_book(
                 book_events,
                 symbol=self.settings.btc_symbol,
                 max_age_seconds=self.settings.delta_book_max_age_seconds,
-                through=close,
+                through=publication_cutoff,
             )
         except (DeltaDataIntegrityError, ValueError, KeyError) as exc:
             book = replay_order_book((), symbol=self.settings.btc_symbol, through=close)
             evidence_errors.append(f"Order-book replay failed closed: {type(exc).__name__}.")
-        book_top = book.top_of_book(now=close)
+        book_top = book.top_of_book(now=publication_cutoff)
         context_rows = self.store.btc_context_as_of(publication_cutoff)
+        context_enabled = {
+            "binance_spot": self.settings.binance_context_enabled,
+            "binance_futures": self.settings.binance_futures_context_enabled,
+            "coinbase_spot": self.settings.coinbase_context_enabled,
+            "alternative_me": self.settings.alternative_me_context_enabled,
+            "marketaux": self.settings.marketaux_context_enabled
+            and bool(self.settings.marketaux_api_key.get_secret_value()),
+            "fred": self.settings.fred_context_enabled
+            and bool(self.settings.fred_api_key.get_secret_value()),
+            "coinglass": self.settings.coinglass_enabled and bool(self.settings.coinglass_api_key),
+        }
+        context_health = {
+            name: self.store.source_health_as_of(f"btc_context:{name}", through=publication_cutoff)
+            for name in (
+                "binance_spot",
+                "binance_futures",
+                "coinbase_spot",
+                "alternative_me",
+                "marketaux",
+                "fred",
+                "coinglass",
+            )
+        }
+
+        def context_health_name(source: str) -> str | None:
+            if source.startswith("binance_spot"):
+                return "binance_spot"
+            if source.startswith("binance_usdm"):
+                return "binance_futures"
+            return {
+                "coinbase_exchange_rest_candles": "coinbase_spot",
+                "alternative_me_fng": "alternative_me",
+                "marketaux_news": "marketaux",
+                "fred_series_observations": "fred",
+                "coinglass_v4": "coinglass",
+            }.get(source)
+
+        def eligible_context_row(row: dict) -> bool:
+            if row.get("freshness") != "FRESH":
+                return False
+            health_name = context_health_name(str(row["source"]))
+            if health_name and not context_enabled[health_name]:
+                return False
+            health = context_health.get(health_name) if health_name else None
+            return health is None or health.get("state") in {
+                "AVAILABLE",
+                "VALID",
+                "CONNECTED",
+            }
+
+        eligible_context_rows = [row for row in context_rows if eligible_context_row(row)]
 
         def context_value(source: str, metric: str) -> str | None:
             row = next(
                 (
                     item
-                    for item in context_rows
+                    for item in eligible_context_rows
                     if item["source"] == source and item["metric"] == metric
                 ),
                 None,
@@ -479,6 +682,54 @@ class BTCReportService:
         except FeatureIntegrityError:
             candles_4h = []
 
+        hourly_source = f"delta_btc_hourly:{self.settings.btc_symbol}"
+        hourly_health = self.store.source_health_as_of(hourly_source, through=publication_cutoff)
+        hourly_fetch_health = self.store.source_health_as_of(
+            f"delta_btc_hourly_fetch:{self.settings.btc_symbol}",
+            through=publication_cutoff,
+        )
+        hourly_after_cutoff = self.store.rest_candle_arrived_after(
+            symbol=self.settings.btc_symbol,
+            resolution="1h",
+            publication_cutoff=publication_cutoff,
+            observed_through=generated,
+            eligible_through=close,
+        )
+        expected_hourly_close = close.replace(minute=0, second=0, microsecond=0)
+        expected_four_hour_close = expected_hourly_close.replace(
+            hour=(expected_hourly_close.hour // 4) * 4
+        )
+        one_hour_coverage = _horizon_coverage(
+            candles_1h,
+            minutes=60,
+            expected_latest_close=expected_hourly_close,
+            health=hourly_health,
+            fetch_health=hourly_fetch_health,
+            arrived_after_cutoff=hourly_after_cutoff,
+            empty_reason="missing history",
+        )
+        four_hour_coverage = _horizon_coverage(
+            candles_4h,
+            minutes=240,
+            expected_latest_close=expected_four_hour_close,
+            health=hourly_health,
+            fetch_health=hourly_fetch_health,
+            arrived_after_cutoff=hourly_after_cutoff,
+            empty_reason="missing hourly history",
+        )
+        horizon_coverage = {
+            "1h": one_hour_coverage,
+            "4h": four_hour_coverage,
+        }
+        eligible_hourly = (
+            _continuous_suffix(candles_1h, minutes=60) if one_hour_coverage.state == "FRESH" else []
+        )
+        eligible_four_hour = (
+            _continuous_suffix(candles_4h, minutes=240)
+            if four_hour_coverage.state == "FRESH"
+            else []
+        )
+
         latest = candles_5m[-1] if candles_5m else None
         complete_latest = bool(latest and latest.open_time + timedelta(minutes=5) == close)
         closes = [_decimal(row.close) for row in candles_5m]
@@ -490,8 +741,8 @@ class BTCReportService:
         bands = _bollinger(closes)
         rvol = _relative_volume(candles_5m)
         short_bias = _bias(candles_5m) if complete_latest else "UNAVAILABLE"
-        one_hour_bias = _structured_bias(candles_1h)
-        four_hour_bias = _structured_bias(candles_4h)
+        one_hour_bias = _structured_bias(eligible_hourly)
+        four_hour_bias = _structured_bias(eligible_four_hour)
         if one_hour_bias == four_hour_bias and one_hour_bias in {"BULLISH", "BEARISH"}:
             context_bias = one_hour_bias
         elif "UNAVAILABLE" in {one_hour_bias, four_hour_bias}:
@@ -558,7 +809,7 @@ class BTCReportService:
                 if len(candles_5m) >= 288
                 else None
             ),
-            "atr_4h_14": _fmt(_atr(candles_4h), 2),
+            "atr_4h_14": _fmt(_atr(eligible_four_hour), 2),
             "binance_spot_close": context_value("binance_spot_rest_klines", "spot_close"),
             "binance_spot_net_flow_5m": context_value(
                 "binance_spot_rest_klines", "spot_net_taker_quote_flow_5m"
@@ -606,35 +857,124 @@ class BTCReportService:
             indicators["binance_futures_quote_volume_5m"],
             indicators["binance_futures_net_flow_5m"],
         )
-        warnings: list[str] = []
-        warnings.extend(evidence_errors)
+        required_failures: list[str] = []
+        required_failures.extend(evidence_errors)
         if not complete_latest:
-            warnings.append("The scheduled 5m candle is absent; no partial candle was used.")
-        if len(candles_1h) < 50 or len(candles_4h) < 50:
-            warnings.append("1h/4h context coverage is insufficient for complete EMA context.")
-        if not trades:
-            warnings.append("No point-in-time executed-trade flow is available for this slot.")
-        if book_top is None:
-            warnings.append(
-                "No fresh, validated point-in-time Delta order book is available: "
-                f"{book.quality(now=close)[1]}."
+            required_failures.append(
+                "The scheduled 5m candle is absent; no partial candle was used."
             )
-        if indicators["binance_spot_close"] is None:
-            warnings.append("Binance spot context is unavailable for this publication boundary.")
-        if indicators["coinbase_spot_close"] is None:
-            warnings.append("Coinbase spot context is unavailable for this publication boundary.")
-        if indicators["binance_open_interest"] is None:
-            warnings.append("Binance USD-M derivatives context is unavailable for this boundary.")
-        if indicators["aggregate_open_interest_usd"] is None:
-            warnings.append("CoinGlass aggregate OI/funding is unavailable or not entitled.")
-        if not any(row["source"] == "marketaux_news" for row in context_rows):
-            warnings.append("Timestamped news coverage is unavailable or its last check failed.")
-        if not any(row["source"] == "fred_series_observations" for row in context_rows):
-            warnings.append("FRED yield/equity context is unavailable for this boundary.")
-        warnings.append(
-            "The posture is deterministic and uncalibrated; it is not a probability or advice."
+        if one_hour_coverage.state != "FRESH":
+            required_failures.append(
+                "1–4h context unavailable · "
+                f"{one_hour_coverage.actual_count}/50 closed hourly candles · "
+                f"{one_hour_coverage.reason}."
+            )
+        if four_hour_coverage.state != "FRESH":
+            required_failures.append(
+                "4–24h assessment unavailable · "
+                f"{four_hour_coverage.actual_count}/50 complete four-hour candles · "
+                f"{four_hour_coverage.reason}."
+            )
+        if not trades:
+            required_failures.append(
+                "No point-in-time executed-trade flow is available for this slot."
+            )
+        if book_top is None:
+            required_failures.append(
+                "No fresh, validated point-in-time Delta order book is available: "
+                f"{book.quality(now=publication_cutoff)[1]}."
+            )
+        observed_sources = {row["source"] for row in eligible_context_rows}
+        enabled_binance_health = [
+            health
+            for enabled, health in (
+                (self.settings.binance_context_enabled, context_health["binance_spot"]),
+                (
+                    self.settings.binance_futures_context_enabled,
+                    context_health["binance_futures"],
+                ),
+            )
+            if enabled and health is not None
+        ]
+
+        def health_priority(health: dict) -> tuple[int, str]:
+            detail = str(health.get("detail", "")).lower()
+            state = health.get("state")
+            if state == "ACCESS_DENIED" or any(
+                marker in detail for marker in ("403", "401", "access", "entitle")
+            ):
+                priority = 3
+            elif state == "UNAVAILABLE":
+                priority = 2
+            elif state == "STALE":
+                priority = 1
+            else:
+                priority = 0
+            return priority, str(health.get("heartbeat_at_utc", ""))
+
+        binance_health = (
+            max(enabled_binance_health, key=health_priority) if enabled_binance_health else None
         )
-        quality = "FRESH" if complete_latest and not warnings[:2] else "INCOMPLETE"
+        optional_coverage = {
+            "binance": _optional_source_state(
+                enabled=(
+                    self.settings.binance_context_enabled
+                    or self.settings.binance_futures_context_enabled
+                ),
+                credential_present=True,
+                observation_sources=observed_sources,
+                accepted_sources={
+                    "binance_spot_rest_klines",
+                    "binance_spot_24h_ticker",
+                    "binance_usdm_open_interest",
+                    "binance_usdm_premium_index",
+                    "binance_usdm_funding_history",
+                    "binance_usdm_funding_info",
+                    "binance_usdm_rest_klines",
+                },
+                health=binance_health,
+            ),
+            "coinbase": _optional_source_state(
+                enabled=self.settings.coinbase_context_enabled,
+                credential_present=True,
+                observation_sources=observed_sources,
+                accepted_sources={"coinbase_exchange_rest_candles"},
+                health=context_health["coinbase_spot"],
+            ),
+            "alternative_me": _optional_source_state(
+                enabled=self.settings.alternative_me_context_enabled,
+                credential_present=True,
+                observation_sources=observed_sources,
+                accepted_sources={"alternative_me_fng"},
+                health=context_health["alternative_me"],
+            ),
+            "coinglass": _optional_source_state(
+                enabled=self.settings.coinglass_enabled,
+                credential_present=bool(self.settings.coinglass_api_key),
+                observation_sources=observed_sources,
+                accepted_sources={"coinglass_v4"},
+                health=context_health["coinglass"],
+            ),
+            "marketaux": _optional_source_state(
+                enabled=self.settings.marketaux_context_enabled,
+                credential_present=bool(self.settings.marketaux_api_key.get_secret_value()),
+                observation_sources=observed_sources,
+                accepted_sources={"marketaux_news"},
+                health=context_health["marketaux"],
+            ),
+            "fred": _optional_source_state(
+                enabled=self.settings.fred_context_enabled,
+                credential_present=bool(self.settings.fred_api_key.get_secret_value()),
+                observation_sources=observed_sources,
+                accepted_sources={"fred_series_observations"},
+                health=context_health["fred"],
+            ),
+        }
+        advisories = (
+            "The posture is deterministic and uncalibrated; it is not a probability or advice.",
+        )
+        warnings = list(required_failures)
+        quality = "FRESH" if not required_failures else "INCOMPLETE"
         prior_any = self.store.previous_btc_report(close)
         previous_report = self.store.btc_report_at_close(close - timedelta(minutes=5))
         if previous_report is None and prior_any is None:
@@ -695,6 +1035,10 @@ class BTCReportService:
             "trade_event_ids": [event.event_id for event in trade_tail],
             "book_event_ids": [event.event_id for event in book_events],
             "context_observations": context_rows,
+            "horizon_coverage": {
+                key: value.model_dump(mode="json") for key, value in horizon_coverage.items()
+            },
+            "optional_coverage": optional_coverage,
         }
         canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
         evidence_digest = hashlib.sha256(canonical.encode()).hexdigest()
@@ -727,11 +1071,13 @@ class BTCReportService:
                 received_at_utc=latest_available,
                 freshness="FRESH" if complete_latest else "INCOMPLETE",
                 coverage=(
-                    f"{len(candles_5m)} closed 5m candles; {len(candles_1h)} closed 1h candles"
+                    f"{len(candles_5m)} closed 5m candles; "
+                    f"{one_hour_coverage.actual_count} closed 1h candles; "
+                    f"{four_hour_coverage.actual_count} complete 4h candles"
                 ),
             )
         ]
-        for context in context_rows:
+        for context in eligible_context_rows:
             provenance_rows.append(
                 SourceProvenance(
                     source=context["source"],
@@ -759,7 +1105,7 @@ class BTCReportService:
                     coverage=context["coverage"],
                 )
             )
-        if not context_rows:
+        if not eligible_context_rows:
             provenance_rows.append(
                 SourceProvenance(
                     source="optional_context_sources",
@@ -774,7 +1120,7 @@ class BTCReportService:
         context_summary = tuple(
             f"{row['source']} {row['metric']}={str(row['value'])[:180]} {row['unit']} "
             f"(effective {row['effective_at_utc']})"
-            for row in context_rows[:8]
+            for row in eligible_context_rows[:8]
             if row["source"] in {"marketaux_news", "fred_series_observations", "alternative_me_fng"}
         )
         sections = self._sections(
@@ -792,6 +1138,9 @@ class BTCReportService:
             comparison=comparison,
             provenance=provenance,
             warnings=tuple(warnings),
+            advisories=advisories,
+            horizon_coverage=horizon_coverage,
+            optional_coverage=optional_coverage,
             previous_bias=previous_report.short_bias if previous_report else None,
             last_bias_change=bias_change,
             context_summary=context_summary,
@@ -820,6 +1169,10 @@ class BTCReportService:
             indicators=indicators,
             levels=levels,
             source_provenance=provenance,
+            horizon_coverage=horizon_coverage,
+            optional_coverage=optional_coverage,
+            required_failures=tuple(required_failures),
+            advisories=advisories,
             warnings=tuple(warnings),
             sections=sections,
             rendered_text="\n\n".join(sections),
@@ -854,6 +1207,30 @@ class BTCReportService:
         funding_interval_text = (
             f"per {funding_interval}h interval" if funding_interval else "interval unavailable"
         )
+        hourly = facts["horizon_coverage"]["1h"]
+        four_hour = facts["horizon_coverage"]["4h"]
+
+        def horizon_summary(coverage: HorizonCoverage, unit: str) -> str:
+            unavailable = " unavailable" if coverage.state != "FRESH" else ""
+            return (
+                f"{unavailable} · {coverage.actual_count}/{coverage.required_count} {unit} · "
+                f"{coverage.state} · {coverage.reason}"
+            )
+
+        def horizon_evidence(label: str, coverage: HorizonCoverage, unit: str) -> str:
+            def value(timestamp: datetime | None) -> str:
+                return timestamp.astimezone(UTC).isoformat() if timestamp else "none"
+
+            return (
+                f"- {label}: {coverage.actual_count}/{coverage.required_count} {unit}; "
+                f"state={coverage.state}; latest eligible close="
+                f"{value(coverage.latest_eligible_close_utc)}; fetch attempt="
+                f"{value(coverage.last_fetch_attempt_utc)}; fetch success="
+                f"{value(coverage.last_fetch_success_utc)}; reason={coverage.reason}"
+            )
+
+        hourly_reason = horizon_summary(hourly, "closed hourly candles")
+        four_hour_reason = horizon_summary(four_hour, "complete four-hour candles")
         previous_bias = facts["previous_bias"] or "no prior"
         if facts["last_bias_change"] is None:
             since_change = "last verified bias change unavailable"
@@ -871,7 +1248,8 @@ class BTCReportService:
             "1. ASSESSMENT\n"
             f"{facts['display_time_ist']} | {previous_bias} -> {facts['short_bias']} | "
             f"{facts['posture']}. {since_change}. "
-            f"4-24h={facts['slow_bias']}; 1-4h={facts['medium_bias']}; "
+            f"4-24h={facts['slow_bias']}{four_hour_reason}; "
+            f"1-4h={facts['medium_bias']}{hourly_reason}; "
             f"quality={facts['quality']}; agreement={facts['agreement']}",
             "2. LATEST DATA\n"
             f"Delta India BTCUSD close={indicators['close'] or unavailable} USD/BTC; "
@@ -942,19 +1320,27 @@ class BTCReportService:
             "DXY and FedWatch probabilities are unavailable without an entitled "
             "timestamped source.\n"
             + (
-                "\n".join(f"- {line}" for line in facts["context_summary"])
+                "\n".join(f"- {line[:240]}" for line in facts["context_summary"][:4])
                 if facts["context_summary"]
                 else "- No entitled macro/news observations are available at this boundary."
             )
             + "\n"
             + "\n".join(
-                f"- {source.source}: {source.freshness}; {source.coverage}"
-                for source in facts["provenance"][:12]
+                f"- {source.source[:60]}: {source.freshness}; {source.coverage[:180]}"
+                for source in facts["provenance"][:6]
+            )
+            + "\nHorizon evidence:\n"
+            + horizon_evidence("1h", hourly, "closed hourly candles")
+            + "\n"
+            + horizon_evidence("4h", four_hour, "complete four-hour candles")
+            + "\nOptional coverage: "
+            + "; ".join(
+                f"{source}={state}" for source, state in sorted(facts["optional_coverage"].items())
             ),
             "7. CONCLUSION / POSTURE\n"
             f"{facts['posture']} - deterministic, uncalibrated research observation only. "
             "Automatic trading is absent.\n"
-            + "\n".join(f"- {warning}" for warning in facts["warnings"]),
+            + "\n".join(f"- {message}" for message in (*facts["warnings"], *facts["advisories"])),
         )
 
 
@@ -1215,13 +1601,17 @@ async def main() -> None:
                 }
             )
             fixture_store = Store(fixture_settings.database_path)
-            for resolution, count, minutes in (("5m", 320, 5), ("1h", 240, 60)):
-                start = close - timedelta(minutes=count * minutes)
-                candles = []
+
+            def fixture_candles(
+                resolution: str, count: int, through: datetime, available: datetime
+            ) -> list[Candle]:
+                minutes = {"5m": 5, "1h": 60}[resolution]
+                start = through - timedelta(minutes=count * minutes)
+                rows = []
                 for index in range(count):
                     opened = start + timedelta(minutes=index * minutes)
                     price = 60_000 + index * 3
-                    candles.append(
+                    rows.append(
                         Candle(
                             symbol="BTCUSD",
                             resolution=resolution,
@@ -1232,25 +1622,60 @@ async def main() -> None:
                             close=price + 2,
                             volume_contracts=100 + index % 9,
                             source="OFFLINE_FIXTURE_NOT_LIVE",
-                            available_at_utc=close + timedelta(seconds=2),
+                            available_at_utc=available,
                         )
                     )
-                fixture_store.journal_rest_candles(
-                    source="OFFLINE_FIXTURE_NOT_LIVE",
-                    symbol="BTCUSD",
-                    resolution=resolution,
-                    request_start=start,
-                    request_end=close,
-                    response_available_at=close + timedelta(seconds=2),
-                    candles=candles,
-                )
-            report = BTCReportService(fixture_store, fixture_settings).generate(
+                return rows
+
+            initial_5m = fixture_candles("5m", 320, close, close + timedelta(seconds=2))
+            fixture_store.journal_rest_candles(
+                source="OFFLINE_FIXTURE_NOT_LIVE",
+                symbol="BTCUSD",
+                resolution="5m",
+                request_start=initial_5m[0].open_time,
+                request_end=close,
+                response_available_at=close + timedelta(seconds=2),
+                candles=initial_5m,
+            )
+            before = BTCReportService(fixture_store, fixture_settings).generate(
                 close,
                 generated_at=close + timedelta(seconds=5),
                 mode=BTCReportMode.REPLAY,
-                revision="offline-fixture-v1",
+                revision="offline-fixture-before-hourly-v2",
             )
-            print(report.rendered_text)
+
+            backfill_available = close + timedelta(minutes=2)
+            hourly = fixture_candles("1h", 240, close, backfill_available)
+            fixture_store.journal_rest_candles(
+                source="OFFLINE_FIXTURE_NOT_LIVE",
+                symbol="BTCUSD",
+                resolution="1h",
+                request_start=hourly[0].open_time,
+                request_end=close,
+                response_available_at=backfill_available,
+                candles=hourly,
+            )
+            next_close = close + timedelta(minutes=5)
+            next_5m = fixture_candles("5m", 1, next_close, next_close + timedelta(seconds=2))
+            fixture_store.journal_rest_candles(
+                source="OFFLINE_FIXTURE_NOT_LIVE",
+                symbol="BTCUSD",
+                resolution="5m",
+                request_start=close,
+                request_end=next_close,
+                response_available_at=next_close + timedelta(seconds=2),
+                candles=next_5m,
+            )
+            after = BTCReportService(fixture_store, fixture_settings).generate(
+                next_close,
+                generated_at=next_close + timedelta(seconds=5),
+                mode=BTCReportMode.REPLAY,
+                revision="offline-fixture-after-hourly-v2",
+            )
+            print("=== OFFLINE FIXTURE BEFORE HOURLY BACKFILL ===")
+            print(before.rendered_text)
+            print("\n=== OFFLINE FIXTURE AFTER HOURLY BACKFILL ===")
+            print(after.rendered_text)
         return
     store = Store(settings.database_path)
     now = datetime.now(UTC)

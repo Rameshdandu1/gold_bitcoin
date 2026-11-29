@@ -1,8 +1,11 @@
 """Windows-friendly separate worker. Public market feed; NEVER places orders."""
 
 import asyncio
+import inspect
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -18,7 +21,7 @@ from marketintel.delta import (
     OrderBookAssembler,
 )
 from marketintel.detectors import BAR_MINUTES, create_candidate
-from marketintel.models import Instrument, SignalState, Status
+from marketintel.models import Candle, Instrument, SignalState, Status
 from marketintel.orchestration import frozen_provider_config
 from marketintel.quantitative import (
     QUANT_ENGINE_CONFIGS,
@@ -38,6 +41,204 @@ from marketintel.storage import Store
 LOGGER = logging.getLogger(__name__)
 ENGINE_CONFIGS = QUANT_ENGINE_CONFIGS
 MAX_DELTA_CANDLES_PER_RESPONSE = 2_000
+BTC_HOURLY_SOURCE = "delta_btc_hourly"
+
+
+@dataclass(frozen=True)
+class HourlyHistorySyncResult:
+    state: str
+    eligible_candles: int
+    fetched_candles: int
+    missing_intervals: int
+
+
+def _completed_hour(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+
+
+def _missing_hour_ranges(
+    *, start: datetime, end: datetime, existing: set[datetime]
+) -> list[tuple[datetime, datetime]]:
+    missing: list[datetime] = []
+    cursor = start
+    while cursor < end:
+        if cursor not in existing:
+            missing.append(cursor)
+        cursor += timedelta(hours=1)
+    if not missing:
+        return []
+    ranges: list[tuple[datetime, datetime]] = []
+    range_start = missing[0]
+    previous = missing[0]
+    for opened in missing[1:]:
+        if opened != previous + timedelta(hours=1):
+            ranges.append((range_start, previous + timedelta(hours=1)))
+            range_start = opened
+        previous = opened
+    ranges.append((range_start, previous + timedelta(hours=1)))
+    return ranges
+
+
+async def _sleep_result(sleep: Callable[[float], Awaitable[None] | None], seconds: float) -> None:
+    result = sleep(seconds)
+    if inspect.isawaitable(result):
+        await result
+
+
+async def sync_btc_hourly_history_once(
+    settings: Settings,
+    store: Store,
+    symbol: str,
+    *,
+    rest: DeltaREST | None = None,
+    now: datetime | None = None,
+    sleep: Callable[[float], Awaitable[None] | None] = asyncio.sleep,
+    clock: Callable[[], datetime] | None = None,
+) -> HourlyHistorySyncResult:
+    """Repair the bounded BTC 1h series without blocking five-minute publication."""
+
+    def event_now() -> datetime:
+        value = clock() if clock is not None else datetime.now(UTC)
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("clock must return a timezone-aware datetime")
+        return value.astimezone(UTC)
+
+    current = (now or event_now()).astimezone(UTC)
+    end = _completed_hour(current)
+    start = end - timedelta(days=settings.btc_hourly_lookback_days)
+    source = f"{BTC_HOURLY_SOURCE}:{symbol}"
+    fetch_source = f"{BTC_HOURLY_SOURCE}_fetch:{symbol}"
+    existing_rows = store.latest_rest_candles(
+        symbol=symbol, resolution="1h", through=current, limit=5000
+    )
+    existing = {
+        row.open_time.astimezone(UTC)
+        for row in existing_rows
+        if start <= row.open_time.astimezone(UTC) < end
+    }
+    missing = _missing_hour_ranges(start=start, end=end, existing=existing)
+    if not missing:
+        store.record_source_status(
+            source,
+            "AVAILABLE",
+            f"hourly history current; eligible={len(existing)}",
+            occurred_at=current,
+        )
+        return HourlyHistorySyncResult("CURRENT", len(existing), 0, 0)
+
+    client = rest or DeltaREST(settings.delta_rest_url)
+    fetched_by_open: dict[datetime, Candle] = {}
+    completed_at = current
+    last_error: Exception | None = None
+    for attempt in range(1, settings.btc_hourly_retry_attempts + 1):
+        attempt_at = event_now()
+        store.record_source_status(
+            fetch_source,
+            "FETCHING",
+            f"attempt={attempt}; missing_intervals={len(missing)}",
+            occurred_at=attempt_at,
+        )
+        store.record_source_status(
+            source,
+            "FETCHING",
+            f"attempt={attempt}; missing_intervals={len(missing)}",
+            occurred_at=attempt_at,
+        )
+        try:
+            for range_start, range_end in missing:
+                cursor = range_start
+                page_span = timedelta(hours=MAX_DELTA_CANDLES_PER_RESPONSE)
+                while cursor < range_end:
+                    page_end = min(cursor + page_span, range_end)
+                    rows = await client.historical_candles(symbol, "1h", cursor, page_end)
+                    eligible = [
+                        row
+                        for row in rows
+                        if cursor <= row.open_time < page_end
+                        and row.open_time + timedelta(hours=1) <= end
+                    ]
+                    page_available_at = max(
+                        (
+                            row.available_at_utc
+                            for row in eligible
+                            if row.available_at_utc is not None
+                        ),
+                        default=current,
+                    )
+                    page_available_at = max(event_now(), page_available_at)
+                    completed_at = max(completed_at, page_available_at)
+                    store.journal_rest_candles(
+                        source="delta_india_rest_v2_history_candles",
+                        symbol=symbol,
+                        resolution="1h",
+                        request_start=cursor,
+                        request_end=page_end,
+                        response_available_at=page_available_at,
+                        candles=eligible,
+                    )
+                    for row in eligible:
+                        fetched_by_open[row.open_time.astimezone(UTC)] = row
+                    cursor = page_end
+            combined = existing | set(fetched_by_open)
+            remaining = _missing_hour_ranges(start=start, end=end, existing=combined)
+            if remaining:
+                raise RuntimeError("hourly history response omitted required intervals")
+        except Exception as exc:
+            last_error = exc
+            if attempt < settings.btc_hourly_retry_attempts:
+                await _sleep_result(
+                    sleep, settings.btc_hourly_retry_base_seconds * (2 ** (attempt - 1))
+                )
+                continue
+            break
+        else:
+            store.record_source_status(
+                fetch_source,
+                "AVAILABLE",
+                f"hourly history repaired; eligible={len(combined)}; "
+                f"fetched={len(fetched_by_open)}",
+                occurred_at=completed_at,
+            )
+            store.record_source_status(
+                source,
+                "AVAILABLE",
+                f"hourly history repaired; eligible={len(combined)}; "
+                f"fetched={len(fetched_by_open)}",
+                occurred_at=completed_at,
+            )
+            return HourlyHistorySyncResult(
+                "AVAILABLE", len(combined), len(fetched_by_open), len(missing)
+            )
+
+    failed_at = event_now()
+    store.record_source_status(
+        fetch_source,
+        "UNAVAILABLE",
+        f"hourly fetch failed: {type(last_error).__name__ if last_error else 'UnknownError'}",
+        occurred_at=failed_at,
+    )
+    store.record_source_status(
+        source,
+        "UNAVAILABLE",
+        f"hourly fetch failed: {type(last_error).__name__ if last_error else 'UnknownError'}",
+        occurred_at=failed_at,
+    )
+    return HourlyHistorySyncResult("FAILED", len(existing), len(fetched_by_open), len(missing))
+
+
+async def maintain_btc_hourly_history(settings: Settings, store: Store, symbol: str) -> None:
+    """Single running owner for startup repair and completed UTC-hour refresh."""
+    rest = DeltaREST(settings.delta_rest_url)
+    while True:
+        now = datetime.now(UTC)
+        result = await sync_btc_hourly_history_once(settings, store, symbol, rest=rest, now=now)
+        if result.state == "FAILED":
+            await asyncio.sleep(settings.poll_seconds)
+            continue
+        next_refresh = _completed_hour(now) + timedelta(
+            hours=1, seconds=settings.btc_hourly_refresh_delay_seconds
+        )
+        await asyncio.sleep(max((next_refresh - datetime.now(UTC)).total_seconds(), 1))
 
 
 def _resolution(engine: object) -> str:
@@ -714,6 +915,13 @@ async def main() -> None:
                             public_market_stream(settings, store, list(symbols.values()))
                         ),
                     }
+                    btc_symbol = symbols.get("BTC")
+                    if btc_symbol is not None:
+                        market_tasks.add(
+                            asyncio.create_task(
+                                maintain_btc_hourly_history(settings, store, btc_symbol)
+                            )
+                        )
             if not symbols:
                 _sweep_all_quant_candidates(store, now=datetime.now(UTC))
                 store.record_source_status(
