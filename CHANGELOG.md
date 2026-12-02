@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 The project uses four-part release versions for shipped milestones.
 
+## Unreleased
+
+### Added
+
+- Add an independent immutable BTC ten-minute bias/structural-change worker over exact T−10/T−5/T
+  five-minute originals, with authenticated 5m/10m views and separate Telegram opt-in.
+- Add field-level provider coverage, closed-15m event identity and two-category materiality rules.
+- Add default-off strict OpenAI reporting narration with a single dispatch claim, dedicated
+  daily/30-day allowances under shared spend governance, and deterministic fallback.
+
+### Evidence and safety
+
+- Synthetic/fake-transport tests cover missing inputs, recovery versus confirmed break, concurrency,
+  authentication, budget refusal and provider failure without making paid calls or sending messages.
+- External source licensing/access, live delivery, paid-model smoke and destination Windows service
+  recovery remain unverified operational gates.
+
 ## [0.6.4.0] - 2026-11-29
 
 ### Added

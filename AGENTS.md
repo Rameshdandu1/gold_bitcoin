@@ -28,6 +28,13 @@ Before coding: inspect `git status`, create/identify a task branch, reproduce th
   failure must degrade only dependent fields; never delay or rewrite the original publication.
   Reconstructed outage slots remain `MISSED`/backfill and must not be sent as live. Telegram report
   delivery is independent of Slack/candidate eligibility and stays disabled by default.
+- Scheduled BTC ten-minute reports are derived observations over exact committed five-minute
+  originals at T−10/T−5/T. They own no feed and cannot rewrite an input, reconstruct a missed live
+  slot, create a candidate or transfer a 15m event to a 1h/4h bias. Ten-minute Telegram preference
+  is separate and default-off. Reporting-only OpenAI narration requires its dedicated model and
+  purpose allowances under the shared spend ledger; one dispatch claim per slot, strict event-ID
+  semantics and factual fallback are mandatory. It never changes deterministic facts or candidate
+  AI authorization.
 - The running market worker is the sole continuous owner of Delta BTC one-hour history. It repairs
   the configured lookback and refreshes completed UTC hours outside the five-minute publication
   path. Reports may use only bars closed by market cutoff and available by publication cutoff;

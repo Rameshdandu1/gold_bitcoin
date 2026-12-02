@@ -1,5 +1,25 @@
 # Implementation backlog (technical work order)
 
+## BTC ten-minute bias reporting slice (2026-12-02)
+
+- [x] Separate UTC-aligned worker using exact T/T−5/T−10 five-minute originals, previous 10m
+  publication identity, bounded upstream wait and explicit missed/degraded states.
+- [x] Immutable versioned report, event identity, evidence digest, additive migration, separate
+  schedule/delivery/control state and replay/synthetic isolation.
+- [x] Same-horizon change classification, deduplicated evidence categories, 15m support recovery
+  versus closed/participation-confirmed break, broader-bias materiality and no candidate side effect.
+- [x] Field-level provider coverage for implemented context plus explicit entitlement/interface/
+  display-right gaps for unresolved sources.
+- [x] Default-off strict OpenAI narration with a single dispatch claim, dedicated daily/30-day
+  allowance under shared spend governance, deadline/semantic checks and factual fallback.
+- [x] Additive authenticated 10m APIs, 5m/10m dashboard, independent Telegram opt-in, exact retry
+  payloads and stop/start behavior.
+- [x] Frozen-clock, missing-input, concurrent, materiality, level, AI failure/budget, migration/API
+  regressions and two-state offline preview.
+- [ ] Verify destination live source access/licensing, one authorized Telegram rendering, one
+  separately authorized paid narration call, Windows service restart and a longer timing soak.
+  Fixtures do not establish forecast accuracy, profitability or production parity.
+
 ## BTC five-minute reporting slice (2026-11-28)
 
 ### Hourly evidence/data-quality correction (2026-11-29)

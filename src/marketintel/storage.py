@@ -13,6 +13,7 @@ from pathlib import Path
 from marketintel.analysis import CanonicalAnalysis, candidate_revision_id
 from marketintel.btc_reports import BTCFiveMinuteReport
 from marketintel.btc_telegram import TelegramDeliveryPayload, TelegramPayloadType
+from marketintel.btc_ten_minute_reports import BTCTenMinuteReport
 from marketintel.delta import OrderBookAssembler
 from marketintel.models import (
     AnalystAssessment,
@@ -227,6 +228,7 @@ class Store:
                 ("0009_btc_alert_control", datetime.now(UTC).isoformat()),
             )
             self._apply_btc_readable_telegram_migration(conn)
+            self._apply_btc_ten_minute_report_migration(conn)
             self._backfill_candidate_revision_identities(conn)
 
     def _apply_phase3_migration(self, conn: sqlite3.Connection) -> None:
@@ -629,6 +631,112 @@ class Store:
                 ADD COLUMN format_version TEXT NOT NULL DEFAULT 'btc-telegram-plain-v1';
             ALTER TABLE btc_report_delivery_parts
                 ADD COLUMN payload_type TEXT NOT NULL DEFAULT 'PLAIN_TEXT_V1';
+        """)
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?, ?)",
+            (migration_id, datetime.now(UTC).isoformat()),
+        )
+
+    def _apply_btc_ten_minute_report_migration(self, conn: sqlite3.Connection) -> None:
+        """Separate immutable ten-minute reports, status, delivery and opt-in control."""
+        migration_id = "0011_btc_ten_minute_bias_reports"
+        if conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_id=?", (migration_id,)
+        ).fetchone():
+            return
+        conn.executescript("""
+            CREATE TABLE btc_ten_minute_reports (
+                report_id TEXT PRIMARY KEY,
+                asset TEXT NOT NULL CHECK (asset='BTC'),
+                symbol TEXT NOT NULL,
+                cadence_minutes INTEGER NOT NULL CHECK (cadence_minutes=10),
+                scheduled_close_utc TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                revision TEXT,
+                status TEXT NOT NULL,
+                generated_at_utc TEXT NOT NULL,
+                evidence_digest TEXT NOT NULL,
+                payload_digest TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX btc_ten_report_mode_slot_revision
+                ON btc_ten_minute_reports (
+                    asset, cadence_minutes, scheduled_close_utc, mode, COALESCE(revision, '')
+                );
+            CREATE UNIQUE INDEX btc_ten_report_one_original_live_slot
+                ON btc_ten_minute_reports (asset, cadence_minutes, scheduled_close_utc)
+                WHERE mode='ORIGINAL_LIVE';
+            CREATE INDEX btc_ten_report_history
+                ON btc_ten_minute_reports (scheduled_close_utc DESC, report_id DESC);
+            CREATE TRIGGER btc_ten_reports_no_update
+                BEFORE UPDATE ON btc_ten_minute_reports
+                BEGIN SELECT RAISE(ABORT, 'btc_ten_minute_reports is append-only'); END;
+            CREATE TRIGGER btc_ten_reports_no_delete
+                BEFORE DELETE ON btc_ten_minute_reports
+                BEGIN SELECT RAISE(ABORT, 'btc_ten_minute_reports is append-only'); END;
+
+            CREATE TABLE btc_ten_minute_schedule_slots (
+                scheduled_close_utc TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                observed_at_utc TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                report_id TEXT
+            );
+            CREATE TABLE btc_ten_minute_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                report_id TEXT NOT NULL UNIQUE REFERENCES btc_ten_minute_reports(report_id),
+                destination_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                total_parts INTEGER NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                last_error TEXT
+            );
+            CREATE TABLE btc_ten_minute_delivery_parts (
+                delivery_id TEXT NOT NULL REFERENCES btc_ten_minute_deliveries(delivery_id),
+                part_index INTEGER NOT NULL,
+                text_digest TEXT NOT NULL,
+                text TEXT NOT NULL,
+                format_version TEXT NOT NULL,
+                payload_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at_utc TEXT,
+                lease_owner TEXT,
+                lease_expires_at_utc TEXT,
+                receipt_id TEXT,
+                last_error TEXT,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (delivery_id, part_index)
+            );
+            CREATE INDEX btc_ten_minute_delivery_claim
+                ON btc_ten_minute_delivery_parts (status, retry_at_utc, lease_expires_at_utc);
+            CREATE TABLE btc_ten_minute_alert_control (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                enabled INTEGER NOT NULL,
+                changed_at TEXT,
+                revision INTEGER NOT NULL
+            );
+            INSERT INTO btc_ten_minute_alert_control VALUES (1,0,NULL,0);
+            CREATE TABLE btc_ten_minute_narration_claims (
+                report_id TEXT PRIMARY KEY,
+                scheduled_close_utc TEXT NOT NULL UNIQUE,
+                evidence_digest TEXT NOT NULL,
+                request_digest TEXT NOT NULL,
+                state TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                claimed_at_utc TEXT NOT NULL,
+                deadline_utc TEXT NOT NULL,
+                completed_at_utc TEXT,
+                provider TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                returned_model TEXT,
+                response_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                actual_cost_microusd INTEGER,
+                failure_code TEXT
+            );
         """)
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?, ?)",
@@ -3034,6 +3142,18 @@ class Store:
             "admission_cost_microusd": int(row[4] or 0),
         }
 
+    def provider_calls_since(self, provider: str, *, since: datetime) -> int:
+        """Count durable reservations for one purpose/provider over a rolling window."""
+        if since.tzinfo is None or since.utcoffset() is None:
+            raise ValueError("since must be timezone aware")
+        with self._conn() as conn:
+            value = conn.execute(
+                "SELECT COALESCE(SUM(reserved_calls), 0) FROM budget_ledger "
+                "WHERE provider=? AND created_at_utc>=?",
+                (provider, since.astimezone(UTC).isoformat()),
+            ).fetchone()[0]
+        return int(value or 0)
+
     def persist_btc_report(
         self,
         report: BTCFiveMinuteReport,
@@ -3634,6 +3754,566 @@ class Store:
                 aggregate = "PENDING"
             conn.execute(
                 "UPDATE btc_report_deliveries SET status=?, updated_at_utc=?, last_error=? "
+                "WHERE delivery_id=?",
+                (aggregate, now_text, error, part["delivery_id"]),
+            )
+
+    def persist_btc_ten_minute_report(
+        self,
+        report: BTCTenMinuteReport,
+        *,
+        destination_id: str,
+        payloads: tuple[TelegramDeliveryPayload, ...],
+        delivery_enabled: bool,
+        revision: str | None = None,
+    ) -> BTCTenMinuteReport:
+        """Atomically persist one immutable 10m report and its exact delivery intent."""
+        if not payloads:
+            raise ValueError("A BTC ten-minute report requires at least one delivery part")
+        payload = json.dumps(report.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        payload_digest = hashlib.sha256(payload.encode()).hexdigest()
+        delivery_id = hashlib.sha256(
+            f"btc-10m|{report.report_id}|{destination_id}".encode()
+        ).hexdigest()
+        now_text = report.generated_at_utc.astimezone(UTC).isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT payload_digest, payload FROM btc_ten_minute_reports WHERE report_id=?",
+                (report.report_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] != payload_digest or existing[1] != payload:
+                    raise ValueError("immutable BTC ten-minute report conflict")
+                return BTCTenMinuteReport.model_validate_json(existing[1])
+            try:
+                conn.execute(
+                    "INSERT INTO btc_ten_minute_reports "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        report.report_id,
+                        report.asset,
+                        report.symbol,
+                        report.cadence_minutes,
+                        report.scheduled_close_utc.astimezone(UTC).isoformat(),
+                        report.mode.value,
+                        revision,
+                        report.status.value,
+                        now_text,
+                        report.evidence_digest,
+                        payload_digest,
+                        payload,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("immutable BTC ten-minute report conflict for slot") from exc
+            enabled, changed_at, _ = conn.execute(
+                "SELECT enabled, changed_at, revision FROM btc_ten_minute_alert_control WHERE id=1"
+            ).fetchone()
+            eligible = (
+                delivery_enabled
+                and bool(enabled)
+                and (
+                    changed_at is None
+                    or report.scheduled_close_utc > datetime.fromisoformat(changed_at)
+                )
+            )
+            initial = "PENDING" if eligible else "SUPPRESSED"
+            conn.execute(
+                "INSERT INTO btc_ten_minute_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    delivery_id,
+                    report.report_id,
+                    destination_id,
+                    initial,
+                    len(payloads),
+                    now_text,
+                    now_text,
+                ),
+            )
+            for index, item in enumerate(payloads):
+                conn.execute(
+                    "INSERT INTO btc_ten_minute_delivery_parts "
+                    "(delivery_id, part_index, text_digest, text, format_version, payload_type, "
+                    "status, updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        delivery_id,
+                        index,
+                        hashlib.sha256(item.content.encode()).hexdigest(),
+                        item.content,
+                        item.format_version,
+                        item.payload_type.value,
+                        initial,
+                        now_text,
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO btc_ten_minute_schedule_slots "
+                "(scheduled_close_utc, status, observed_at_utc, detail, report_id) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(scheduled_close_utc) DO UPDATE SET status=excluded.status, "
+                "observed_at_utc=excluded.observed_at_utc, detail=excluded.detail, "
+                "report_id=excluded.report_id",
+                (
+                    report.scheduled_close_utc.astimezone(UTC).isoformat(),
+                    report.status.value,
+                    now_text,
+                    "Immutable ten-minute report and delivery intent committed",
+                    report.report_id,
+                ),
+            )
+        return report
+
+    def claim_btc_ten_minute_narration(
+        self,
+        *,
+        report_id: str,
+        scheduled_close: datetime,
+        evidence_digest: str,
+        request_digest: str,
+        owner: str,
+        now: datetime,
+        deadline: datetime,
+        requested_model: str,
+    ) -> bool:
+        """One immutable paid-dispatch claim per slot; ambiguous claims are never retried."""
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT evidence_digest, request_digest, state FROM "
+                "btc_ten_minute_narration_claims WHERE report_id=?",
+                (report_id,),
+            ).fetchone()
+            if row is not None:
+                if row[0] != evidence_digest or row[1] != request_digest:
+                    raise ValueError("conflicting BTC ten-minute narration claim")
+                return False
+            try:
+                conn.execute(
+                    "INSERT INTO btc_ten_minute_narration_claims "
+                    "(report_id, scheduled_close_utc, evidence_digest, request_digest, state, "
+                    "owner, claimed_at_utc, deadline_utc, provider, requested_model) "
+                    "VALUES (?, ?, ?, ?, 'CLAIMED', ?, ?, ?, 'OPENAI_REPORT_NARRATION', ?)",
+                    (
+                        report_id,
+                        scheduled_close.astimezone(UTC).isoformat(),
+                        evidence_digest,
+                        request_digest,
+                        owner,
+                        now.astimezone(UTC).isoformat(),
+                        deadline.astimezone(UTC).isoformat(),
+                        requested_model,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                return False
+        return True
+
+    def finish_btc_ten_minute_narration(
+        self,
+        *,
+        report_id: str,
+        owner: str,
+        state: str,
+        now: datetime,
+        returned_model: str | None = None,
+        response_id: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        actual_cost_microusd: int | None = None,
+        failure_code: str | None = None,
+    ) -> bool:
+        allowed = {
+            "SUCCEEDED",
+            "BUDGET_DENIED",
+            "TIMEOUT",
+            "REFUSED",
+            "INVALID_OUTPUT",
+            "DISPATCH_UNKNOWN",
+        }
+        if state not in allowed:
+            raise ValueError("unsupported BTC ten-minute narration state")
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "UPDATE btc_ten_minute_narration_claims SET state=?, completed_at_utc=?, "
+                "returned_model=?, response_id=?, input_tokens=?, output_tokens=?, "
+                "actual_cost_microusd=?, failure_code=? WHERE report_id=? AND owner=? "
+                "AND state='CLAIMED'",
+                (
+                    state,
+                    now.astimezone(UTC).isoformat(),
+                    returned_model,
+                    response_id,
+                    input_tokens,
+                    output_tokens,
+                    actual_cost_microusd,
+                    failure_code,
+                    report_id,
+                    owner,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def btc_ten_minute_narration_claim(self, report_id: str) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT report_id, scheduled_close_utc, evidence_digest, request_digest, state, "
+                "claimed_at_utc, deadline_utc, completed_at_utc, provider, requested_model, "
+                "returned_model, response_id, input_tokens, output_tokens, "
+                "actual_cost_microusd, failure_code FROM btc_ten_minute_narration_claims "
+                "WHERE report_id=?",
+                (report_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        fields = (
+            "report_id",
+            "scheduled_close_utc",
+            "evidence_digest",
+            "request_digest",
+            "state",
+            "claimed_at_utc",
+            "deadline_utc",
+            "completed_at_utc",
+            "provider",
+            "requested_model",
+            "returned_model",
+            "response_id",
+            "input_tokens",
+            "output_tokens",
+            "actual_cost_microusd",
+            "failure_code",
+        )
+        return dict(zip(fields, row, strict=True))
+
+    def btc_ten_minute_report_for_slot(
+        self, scheduled_close: datetime, mode: str, *, revision: str | None = None
+    ) -> BTCTenMinuteReport | None:
+        if scheduled_close.tzinfo is None or scheduled_close.utcoffset() is None:
+            raise ValueError("scheduled_close must be timezone aware")
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT payload FROM btc_ten_minute_reports "
+                "WHERE scheduled_close_utc=? AND mode=? AND COALESCE(revision, '')=?",
+                (scheduled_close.astimezone(UTC).isoformat(), mode, revision or ""),
+            ).fetchone()
+        return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
+
+    def latest_btc_ten_minute_report(self) -> BTCTenMinuteReport | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT payload FROM btc_ten_minute_reports "
+                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC LIMIT 1"
+            ).fetchone()
+        return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
+
+    def previous_btc_ten_minute_report(
+        self, scheduled_close: datetime
+    ) -> BTCTenMinuteReport | None:
+        if scheduled_close.tzinfo is None or scheduled_close.utcoffset() is None:
+            raise ValueError("scheduled_close must be timezone aware")
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT payload FROM btc_ten_minute_reports WHERE scheduled_close_utc<? "
+                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC LIMIT 1",
+                (scheduled_close.astimezone(UTC).isoformat(),),
+            ).fetchone()
+        return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
+
+    def btc_ten_minute_report_history(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> list[BTCTenMinuteReport]:
+        bounded_limit = min(max(limit, 1), 500)
+        bounded_offset = max(offset, 0)
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM btc_ten_minute_reports "
+                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC "
+                "LIMIT ? OFFSET ?",
+                (bounded_limit, bounded_offset),
+            ).fetchall()
+        return [BTCTenMinuteReport.model_validate_json(row[0]) for row in rows]
+
+    def btc_ten_minute_report_delivery(self, report_id: str) -> dict | None:
+        """Return durable 10m delivery metadata without exposing message text."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT delivery_id, destination_id, status, total_parts, created_at_utc, "
+                "updated_at_utc, last_error FROM btc_ten_minute_deliveries WHERE report_id=?",
+                (report_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            part_rows = conn.execute(
+                "SELECT part_index, text_digest, status, attempts, retry_at_utc, receipt_id, "
+                "last_error, updated_at_utc, format_version, payload_type "
+                "FROM btc_ten_minute_delivery_parts WHERE delivery_id=? ORDER BY part_index",
+                (row[0],),
+            ).fetchall()
+        part_fields = (
+            "part_index",
+            "text_digest",
+            "status",
+            "attempts",
+            "retry_at_utc",
+            "receipt_id",
+            "last_error",
+            "updated_at_utc",
+            "format_version",
+            "payload_type",
+        )
+        return {
+            "delivery_id": row[0],
+            "report_id": report_id,
+            "destination_id": row[1],
+            "status": row[2],
+            "total_parts": row[3],
+            "created_at_utc": row[4],
+            "updated_at_utc": row[5],
+            "last_error": row[6],
+            "parts": [dict(zip(part_fields, part, strict=True)) for part in part_rows],
+        }
+
+    def record_missed_btc_ten_minute_slots(
+        self, slots: list[datetime], *, observed_at: datetime, detail: str
+    ) -> int:
+        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+            raise ValueError("observed_at must be timezone aware")
+        inserted = 0
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for slot in slots:
+                if slot.tzinfo is None or slot.utcoffset() is None:
+                    raise ValueError("slots must be timezone aware")
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO btc_ten_minute_schedule_slots "
+                    "VALUES (?, 'MISSED', ?, ?, NULL)",
+                    (
+                        slot.astimezone(UTC).isoformat(),
+                        observed_at.astimezone(UTC).isoformat(),
+                        detail,
+                    ),
+                )
+                inserted += cursor.rowcount
+        return inserted
+
+    def btc_ten_minute_slot_is_missed(self, scheduled_close: datetime) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT status FROM btc_ten_minute_schedule_slots WHERE scheduled_close_utc=?",
+                (scheduled_close.astimezone(UTC).isoformat(),),
+            ).fetchone()
+        return bool(row and row[0] == "MISSED")
+
+    def btc_ten_minute_report_status(self, *, limit: int = 500) -> dict:
+        bounded = min(max(limit, 1), 5000)
+        with self._conn() as conn:
+            counts = conn.execute(
+                "SELECT status, COUNT(*) FROM btc_ten_minute_schedule_slots GROUP BY status"
+            ).fetchall()
+            rows = conn.execute(
+                "SELECT scheduled_close_utc, status, observed_at_utc, detail, report_id "
+                "FROM btc_ten_minute_schedule_slots ORDER BY scheduled_close_utc DESC LIMIT ?",
+                (bounded,),
+            ).fetchall()
+            delivery_counts = conn.execute(
+                "SELECT status, COUNT(*) FROM btc_ten_minute_deliveries GROUP BY status"
+            ).fetchall()
+            latest = conn.execute(
+                "SELECT r.scheduled_close_utc, r.generated_at_utc, d.status, d.updated_at_utc, "
+                "r.payload FROM btc_ten_minute_reports r LEFT JOIN btc_ten_minute_deliveries d "
+                "ON d.report_id=r.report_id ORDER BY r.scheduled_close_utc DESC, "
+                "r.generated_at_utc DESC LIMIT 1"
+            ).fetchone()
+        fields = ("scheduled_close_utc", "status", "observed_at_utc", "detail", "report_id")
+        latest_metrics = None
+        if latest is not None:
+            scheduled = datetime.fromisoformat(latest[0])
+            generated = datetime.fromisoformat(latest[1])
+            report = json.loads(latest[4])
+            latest_metrics = {
+                "scheduled_close_utc": latest[0],
+                "generated_at_utc": latest[1],
+                "generation_lag_seconds": (generated - scheduled).total_seconds(),
+                "delivery_status": latest[2],
+                "delivery_updated_at_utc": latest[3],
+                "current_original_id": report.get("current_original_id"),
+                "market_cutoff_utc": report.get("market_cutoff_utc"),
+                "evidence_availability_cutoff_utc": report.get("evidence_availability_cutoff_utc"),
+                "missing_baseline": report.get("baseline_original_id") is None,
+                "missing_intermediate": report.get("intermediate_original_id") is None,
+                "narration": report.get("narration"),
+            }
+        return {
+            "slots": {status: int(count) for status, count in counts},
+            "deliveries": {status: int(count) for status, count in delivery_counts},
+            "recent": [dict(zip(fields, row, strict=True)) for row in rows],
+            "queue_depth": sum(
+                count
+                for status, count in delivery_counts
+                if status in {"PENDING", "RETRY", "CLAIMED"}
+            ),
+            "latest": latest_metrics,
+            "alerts": self.btc_ten_minute_alert_control(),
+        }
+
+    @staticmethod
+    def _btc_ten_minute_alert_control(conn: sqlite3.Connection) -> dict:
+        enabled, changed_at, revision = conn.execute(
+            "SELECT enabled, changed_at, revision FROM btc_ten_minute_alert_control WHERE id=1"
+        ).fetchone()
+        return {"enabled": bool(enabled), "changed_at": changed_at, "revision": revision}
+
+    def btc_ten_minute_alert_control(self) -> dict:
+        with self._conn() as conn:
+            return self._btc_ten_minute_alert_control(conn)
+
+    def set_btc_ten_minute_alerts_enabled(self, enabled: bool, *, now: datetime) -> dict:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            control = self._btc_ten_minute_alert_control(conn)
+            if control["enabled"] == enabled:
+                return control
+            stamp = now.astimezone(UTC).isoformat()
+            conn.execute(
+                "UPDATE btc_ten_minute_alert_control SET enabled=?, changed_at=?, "
+                "revision=revision+1 WHERE id=1",
+                (enabled, stamp),
+            )
+            if not enabled:
+                conn.execute(
+                    "UPDATE btc_ten_minute_delivery_parts SET status='SUPPRESSED', "
+                    "retry_at_utc=NULL, lease_expires_at_utc=NULL, updated_at_utc=? "
+                    "WHERE status IN ('PENDING','RETRY','CLAIMED')",
+                    (stamp,),
+                )
+                conn.execute(
+                    "UPDATE btc_ten_minute_deliveries SET status='SUPPRESSED', updated_at_utc=? "
+                    "WHERE status IN ('PENDING','RETRY')",
+                    (stamp,),
+                )
+            return self._btc_ten_minute_alert_control(conn)
+
+    def btc_ten_minute_part_can_send(self, part: dict) -> bool:
+        with self._conn() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM btc_ten_minute_delivery_parts WHERE delivery_id=? "
+                    "AND part_index=? AND status='CLAIMED' AND lease_owner=?",
+                    (part["delivery_id"], part["part_index"], part["owner"]),
+                ).fetchone()
+                is not None
+            )
+
+    def claim_btc_ten_minute_report_part(
+        self, owner: str, *, now: datetime, lease_seconds: int
+    ) -> dict | None:
+        now_text = now.astimezone(UTC).isoformat()
+        lease_text = (now + timedelta(seconds=lease_seconds)).astimezone(UTC).isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._btc_ten_minute_alert_control(conn)["enabled"]:
+                return None
+            row = conn.execute(
+                "SELECT p.delivery_id, p.part_index, p.text, p.attempts, d.destination_id, "
+                "p.format_version, p.payload_type FROM btc_ten_minute_delivery_parts p "
+                "JOIN btc_ten_minute_deliveries d ON d.delivery_id=p.delivery_id "
+                "WHERE ((p.status IN ('PENDING','RETRY') AND "
+                "(p.retry_at_utc IS NULL OR p.retry_at_utc<=?)) OR "
+                "(p.status='CLAIMED' AND p.lease_expires_at_utc<?)) "
+                "AND NOT EXISTS (SELECT 1 FROM btc_ten_minute_delivery_parts prior "
+                "WHERE prior.delivery_id=p.delivery_id AND prior.part_index<p.part_index "
+                "AND prior.status!='ACKNOWLEDGED') "
+                "ORDER BY d.created_at_utc, p.delivery_id, p.part_index LIMIT 1",
+                (now_text, now_text),
+            ).fetchone()
+            if row is None:
+                return None
+            updated = conn.execute(
+                "UPDATE btc_ten_minute_delivery_parts SET status='CLAIMED', lease_owner=?, "
+                "lease_expires_at_utc=?, updated_at_utc=? WHERE delivery_id=? AND part_index=? "
+                "AND ((status IN ('PENDING','RETRY') AND "
+                "(retry_at_utc IS NULL OR retry_at_utc<=?)) OR "
+                "(status='CLAIMED' AND lease_expires_at_utc<?))",
+                (owner, lease_text, now_text, row[0], row[1], now_text, now_text),
+            )
+            if updated.rowcount != 1:
+                return None
+        return {
+            "delivery_id": row[0],
+            "part_index": row[1],
+            "text": row[2],
+            "attempts": row[3],
+            "destination_id": row[4],
+            "format_version": row[5],
+            "payload_type": row[6],
+            "owner": owner,
+        }
+
+    def finish_btc_ten_minute_report_part(
+        self,
+        part: dict,
+        *,
+        status: str,
+        now: datetime,
+        retry_at: datetime | None = None,
+        receipt_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        if status not in {"ACKNOWLEDGED", "RETRY", "FAILED", "RECEIPT_UNKNOWN"}:
+            raise ValueError("Unsupported BTC ten-minute delivery status")
+        now_text = now.astimezone(UTC).isoformat()
+        retry_text = retry_at.astimezone(UTC).isoformat() if retry_at else None
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if (
+                status == "RETRY"
+                and conn.execute(
+                    "SELECT 1 FROM btc_ten_minute_delivery_parts WHERE delivery_id=? "
+                    "AND part_index=? AND status='SUPPRESSED' AND lease_owner=?",
+                    (part["delivery_id"], part["part_index"], part["owner"]),
+                ).fetchone()
+            ):
+                status, retry_text = "SUPPRESSED", None
+            updated = conn.execute(
+                "UPDATE btc_ten_minute_delivery_parts SET status=?, attempts=attempts+1, "
+                "retry_at_utc=?, lease_owner=NULL, lease_expires_at_utc=NULL, receipt_id=?, "
+                "last_error=?, updated_at_utc=? WHERE delivery_id=? AND part_index=? "
+                "AND status IN ('CLAIMED','SUPPRESSED') AND lease_owner=?",
+                (
+                    status,
+                    retry_text,
+                    receipt_id,
+                    error,
+                    now_text,
+                    part["delivery_id"],
+                    part["part_index"],
+                    part["owner"],
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("BTC ten-minute delivery lease was lost")
+            states = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT status FROM btc_ten_minute_delivery_parts WHERE delivery_id=?",
+                    (part["delivery_id"],),
+                ).fetchall()
+            ]
+            if states and all(item == "ACKNOWLEDGED" for item in states):
+                aggregate = "ACKNOWLEDGED"
+            elif "RECEIPT_UNKNOWN" in states:
+                aggregate = "RECEIPT_UNKNOWN"
+            elif "FAILED" in states:
+                aggregate = "FAILED"
+            elif "SUPPRESSED" in states:
+                aggregate = "SUPPRESSED"
+            elif "RETRY" in states:
+                aggregate = "RETRY"
+            else:
+                aggregate = "PENDING"
+            conn.execute(
+                "UPDATE btc_ten_minute_deliveries SET status=?, updated_at_utc=?, last_error=? "
                 "WHERE delivery_id=?",
                 (aggregate, now_text, error, part["delivery_id"]),
             )

@@ -285,11 +285,17 @@ def operator_settings(settings: Settings) -> dict:
             "paper_collection_enabled": settings.paper_collection_enabled,
             "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
             "telegram_reports_enabled": settings.telegram_reports_enabled,
+            "btc_ten_minute_reports_enabled": settings.btc_ten_minute_reports_enabled,
+            "btc_ten_minute_telegram_enabled": settings.btc_ten_minute_telegram_enabled,
+            "btc_ten_minute_narration_enabled": settings.btc_ten_minute_narration_enabled,
             "trading_enabled": False,
         },
         "models": {
             "openai": settings.openai_model or None,
             "anthropic": settings.anthropic_model or None,
+        },
+        "btc_ten_minute_report": {
+            "narration_model": settings.btc_ten_minute_openai_model or None,
         },
         "providers": {
             "openai_configured": bool(settings.openai_api_key and settings.openai_model),
@@ -307,12 +313,23 @@ def operator_settings(settings: Settings) -> dict:
                 settings.telegram_bot_token.get_secret_value() and settings.telegram_chat_id
             ),
             "telegram_reports_enabled": settings.telegram_reports_enabled,
+            "btc_ten_minute_telegram_enabled": settings.btc_ten_minute_telegram_enabled,
         },
         "limits": {
             "daily_ai_budget_microusd": settings.ai_total_cost_limit_microusd_per_day,
             "daily_ai_call_limit": settings.ai_total_call_limit_per_day,
             "provider_call_limit": settings.ai_provider_call_limit_per_day,
             "provider_deadline_seconds": settings.ai_total_deadline_seconds,
+            "btc_ten_minute_wait_seconds": settings.btc_ten_minute_wait_seconds,
+            "btc_ten_minute_narration_deadline_seconds": (
+                settings.btc_ten_minute_narration_deadline_seconds
+            ),
+            "btc_ten_minute_narration_daily_calls": (
+                settings.btc_ten_minute_narration_call_limit_per_day
+            ),
+            "btc_ten_minute_narration_30_day_calls": (
+                settings.btc_ten_minute_narration_call_limit_30_days
+            ),
         },
         "market_data": {
             "book_max_age_seconds": settings.delta_book_max_age_seconds,
