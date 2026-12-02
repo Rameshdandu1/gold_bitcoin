@@ -30,7 +30,8 @@ price remain one price/structure category; syndicated copies of one story remain
 
 An eligible closed 15-minute candle may record a support test/recovery or resistance rejection.
 A closed break becomes confirmed only with aligned executed-flow participation and RVOL at least
-1.1 under rules version `btc-10m-bias-v1`. Event IDs bind the instrument, eligible candle, level
+1.1 under rules version `btc-10m-bias-v2`. Closes at `:15` and `:45` are first eligible in the
+following `:20` and `:50` report rather than being skipped. Event IDs bind the instrument, eligible candle, level
 origin and supporting originals, so the same candle is not new again. A 15-minute event does not
 silently become a 1h or 4h transition.
 
@@ -75,9 +76,14 @@ The dedicated limits cannot exceed 144 calls/day or 4,320 calls/30 days. One dur
 prevents overlapping workers from paying twice. The model receives compact typed facts and event
 IDs, has no tools, and cannot change deterministic biases or confirmation. Unknown IDs, wrong model,
 refusal, truncation, late result, timeout, semantic mismatch, missing key or budget denial selects
-the factual template. Ambiguous dispatch is not retried. Actual returned model, latency, tokens,
-cost and failure reason are retained. This exception is reporting-only and does not enable candidate
-AI review.
+the factual template. Provider-authored prose is not published as factual text; successful output
+is labeled `OPENAI_VALIDATED_EXPLANATION`; every returned explanation must exactly match an
+allow-listed deterministic statement and every event ID must be validated. The request includes
+the previous publication's state, and the report
+separately exposes conservative estimated and actual micro-USD cost. Dispatch timeout is capped to
+the remaining immutable deadline. Ambiguous dispatch is not retried. Actual returned model, latency,
+tokens, cost and failure reason are retained. This
+exception is reporting-only and does not enable candidate AI review.
 
 ## Dashboard, API and Telegram
 

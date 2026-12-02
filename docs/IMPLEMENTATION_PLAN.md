@@ -8,14 +8,18 @@
   schedule/delivery/control state and replay/synthetic isolation.
 - [x] Same-horizon change classification, deduplicated evidence categories, 15m support recovery
   versus closed/participation-confirmed break, broader-bias materiality and no candidate side effect.
-- [x] Field-level provider coverage for implemented context plus explicit entitlement/interface/
-  display-right gaps for unresolved sources.
+- [x] Field-level provider coverage with windows, effective/receipt times, evidence references,
+  carried-forward state and explicit entitlement/interface/display-right gaps.
 - [x] Default-off strict OpenAI narration with a single dispatch claim, dedicated daily/30-day
   allowance under shared spend governance, deadline/semantic checks and factual fallback.
 - [x] Additive authenticated 10m APIs, 5m/10m dashboard, independent Telegram opt-in, exact retry
   payloads and stop/start behavior.
 - [x] Frozen-clock, missing-input, concurrent, materiality, level, AI failure/budget, migration/API
   regressions and two-state offline preview.
+- [x] Merge-review corrections: live-mode read/schedule isolation, every 15m close with same-window
+  participation, neutral catalyst exclusion, remaining-deadline model timeout, deterministic
+  narration rendering/cost evidence, production Telegram call/retry/configuration semantics,
+  late-start missed slots and differing-clock concurrent convergence.
 - [ ] Verify destination live source access/licensing, one authorized Telegram rendering, one
   separately authorized paid narration call, Windows service restart and a longer timing soak.
   Fixtures do not establish forecast accuracy, profitability or production parity.

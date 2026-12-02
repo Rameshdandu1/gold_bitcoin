@@ -96,15 +96,25 @@ class ReportContextItem(BaseModel):
     metric: str
     value: str
     unit: str
+    evidence_reference: str | None = None
+    window_start_utc: datetime | None = None
+    window_end_utc: datetime | None = None
     effective_at_utc: datetime
     observed_at_utc: datetime | None = None
     received_at_utc: datetime
     freshness: Literal["FRESH", "STALE", "INCOMPLETE", "UNAVAILABLE"]
+    coverage: str = "unspecified"
     source_url: str
 
     @model_validator(mode="after")
     def aware_timestamps(self) -> ReportContextItem:
-        values = (self.effective_at_utc, self.observed_at_utc, self.received_at_utc)
+        values = (
+            self.window_start_utc,
+            self.window_end_utc,
+            self.effective_at_utc,
+            self.observed_at_utc,
+            self.received_at_utc,
+        )
         if any(value is not None and value.utcoffset() is None for value in values):
             raise ValueError("Report context timestamps must be timezone aware")
         return self
@@ -456,13 +466,19 @@ def _optional_source_state(
 
 
 def split_telegram_sections(
-    sections: Sequence[str], *, maximum_length: int = 3900
+    sections: Sequence[str],
+    *,
+    maximum_length: int = 3900,
+    report_label: str = "BTC 5-minute report",
 ) -> tuple[str, ...]:
     """Pack whole report sections into bounded plain-text Telegram messages."""
     if maximum_length < 256:
         raise ValueError("maximum_length is too small for a readable report")
     truncation_notice = "\n[Section truncated for Telegram; complete report remains in dashboard.]"
-    header_reserve = len("BTC 5-minute report (9999/9999)\n")
+    normalized_label = report_label.strip()
+    if not normalized_label or "\n" in normalized_label:
+        raise ValueError("report_label must be one non-empty line")
+    header_reserve = len(f"{normalized_label} (9999/9999)\n")
     payload_limit = maximum_length - header_reserve
     parts: list[str] = []
     current = ""
@@ -486,7 +502,7 @@ def split_telegram_sections(
     total = len(parts)
     if total > 1:
         parts = [
-            f"BTC 5-minute report ({index}/{total})\n{part}" for index, part in enumerate(parts, 1)
+            f"{normalized_label} ({index}/{total})\n{part}" for index, part in enumerate(parts, 1)
         ]
         if any(len(part) > maximum_length for part in parts):
             raise ValueError("Part numbering exceeds the Telegram message bound")
@@ -1161,6 +1177,17 @@ class BTCReportService:
                 metric=row["metric"],
                 value=str(row["value"]),
                 unit=row["unit"],
+                evidence_reference=row.get("observation_id"),
+                window_start_utc=(
+                    datetime.fromisoformat(row["window_start_utc"])
+                    if row.get("window_start_utc")
+                    else None
+                ),
+                window_end_utc=(
+                    datetime.fromisoformat(row["window_end_utc"])
+                    if row.get("window_end_utc")
+                    else None
+                ),
                 effective_at_utc=datetime.fromisoformat(row["effective_at_utc"]),
                 observed_at_utc=(
                     datetime.fromisoformat(row["observed_at_utc"])
@@ -1169,6 +1196,7 @@ class BTCReportService:
                 ),
                 received_at_utc=datetime.fromisoformat(row["received_at_utc"]),
                 freshness=row["freshness"],
+                coverage=row.get("coverage", "unspecified"),
                 source_url=row.get("source_url", ""),
             )
             for row in eligible_context_rows[:32]

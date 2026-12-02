@@ -13,7 +13,7 @@ from pathlib import Path
 from marketintel.analysis import CanonicalAnalysis, candidate_revision_id
 from marketintel.btc_reports import BTCFiveMinuteReport
 from marketintel.btc_telegram import TelegramDeliveryPayload, TelegramPayloadType
-from marketintel.btc_ten_minute_reports import BTCTenMinuteReport
+from marketintel.btc_ten_minute_reports import BTCTenMinuteMode, BTCTenMinuteReport
 from marketintel.delta import OrderBookAssembler
 from marketintel.models import (
     AnalystAssessment,
@@ -3784,7 +3784,16 @@ class Store:
             ).fetchone()
             if existing is not None:
                 if existing[0] != payload_digest or existing[1] != payload:
-                    raise ValueError("immutable BTC ten-minute report conflict")
+                    existing_report = BTCTenMinuteReport.model_validate_json(existing[1])
+                    # A concurrent worker can observe the same immutable facts a few
+                    # milliseconds later. generated_at is operational metadata, not
+                    # evidence; converge on the first durable copy while retaining
+                    # conflict detection for every semantic field.
+                    normalized = report.model_copy(
+                        update={"generated_at_utc": existing_report.generated_at_utc}
+                    )
+                    if normalized != existing_report:
+                        raise ValueError("immutable BTC ten-minute report conflict")
                 return BTCTenMinuteReport.model_validate_json(existing[1])
             try:
                 conn.execute(
@@ -3847,21 +3856,22 @@ class Store:
                         now_text,
                     ),
                 )
-            conn.execute(
-                "INSERT INTO btc_ten_minute_schedule_slots "
-                "(scheduled_close_utc, status, observed_at_utc, detail, report_id) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(scheduled_close_utc) DO UPDATE SET status=excluded.status, "
-                "observed_at_utc=excluded.observed_at_utc, detail=excluded.detail, "
-                "report_id=excluded.report_id",
-                (
-                    report.scheduled_close_utc.astimezone(UTC).isoformat(),
-                    report.status.value,
-                    now_text,
-                    "Immutable ten-minute report and delivery intent committed",
-                    report.report_id,
-                ),
-            )
+            if report.mode is BTCTenMinuteMode.ORIGINAL_LIVE:
+                conn.execute(
+                    "INSERT INTO btc_ten_minute_schedule_slots "
+                    "(scheduled_close_utc, status, observed_at_utc, detail, report_id) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(scheduled_close_utc) DO UPDATE SET status=excluded.status, "
+                    "observed_at_utc=excluded.observed_at_utc, detail=excluded.detail, "
+                    "report_id=excluded.report_id",
+                    (
+                        report.scheduled_close_utc.astimezone(UTC).isoformat(),
+                        report.status.value,
+                        now_text,
+                        "Immutable ten-minute report and delivery intent committed",
+                        report.report_id,
+                    ),
+                )
         return report
 
     def claim_btc_ten_minute_narration(
@@ -3999,38 +4009,54 @@ class Store:
             ).fetchone()
         return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
 
-    def latest_btc_ten_minute_report(self) -> BTCTenMinuteReport | None:
+    def latest_btc_ten_minute_report(
+        self, *, mode: str = BTCTenMinuteMode.ORIGINAL_LIVE.value
+    ) -> BTCTenMinuteReport | None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT payload FROM btc_ten_minute_reports "
-                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC LIMIT 1"
+                "SELECT payload FROM btc_ten_minute_reports WHERE mode=? "
+                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC LIMIT 1",
+                (mode,),
             ).fetchone()
         return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
 
     def previous_btc_ten_minute_report(
-        self, scheduled_close: datetime
+        self,
+        scheduled_close: datetime,
+        *,
+        mode: str = BTCTenMinuteMode.ORIGINAL_LIVE.value,
+        revision: str | None = None,
     ) -> BTCTenMinuteReport | None:
         if scheduled_close.tzinfo is None or scheduled_close.utcoffset() is None:
             raise ValueError("scheduled_close must be timezone aware")
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT payload FROM btc_ten_minute_reports WHERE scheduled_close_utc<? "
-                "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC LIMIT 1",
-                (scheduled_close.astimezone(UTC).isoformat(),),
+                "AND mode=? AND COALESCE(revision, '')=? ORDER BY scheduled_close_utc DESC, "
+                "generated_at_utc DESC, report_id DESC LIMIT 1",
+                (
+                    scheduled_close.astimezone(UTC).isoformat(),
+                    mode,
+                    revision or "",
+                ),
             ).fetchone()
         return BTCTenMinuteReport.model_validate_json(row[0]) if row else None
 
     def btc_ten_minute_report_history(
-        self, *, limit: int = 100, offset: int = 0
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        mode: str = BTCTenMinuteMode.ORIGINAL_LIVE.value,
     ) -> list[BTCTenMinuteReport]:
         bounded_limit = min(max(limit, 1), 500)
         bounded_offset = max(offset, 0)
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT payload FROM btc_ten_minute_reports "
+                "SELECT payload FROM btc_ten_minute_reports WHERE mode=? "
                 "ORDER BY scheduled_close_utc DESC, generated_at_utc DESC, report_id DESC "
                 "LIMIT ? OFFSET ?",
-                (bounded_limit, bounded_offset),
+                (mode, bounded_limit, bounded_offset),
             ).fetchall()
         return [BTCTenMinuteReport.model_validate_json(row[0]) for row in rows]
 
@@ -4117,13 +4143,17 @@ class Store:
                 (bounded,),
             ).fetchall()
             delivery_counts = conn.execute(
-                "SELECT status, COUNT(*) FROM btc_ten_minute_deliveries GROUP BY status"
+                "SELECT d.status, COUNT(*) FROM btc_ten_minute_deliveries d "
+                "JOIN btc_ten_minute_reports r ON r.report_id=d.report_id "
+                "WHERE r.mode=? GROUP BY d.status",
+                (BTCTenMinuteMode.ORIGINAL_LIVE.value,),
             ).fetchall()
             latest = conn.execute(
                 "SELECT r.scheduled_close_utc, r.generated_at_utc, d.status, d.updated_at_utc, "
                 "r.payload FROM btc_ten_minute_reports r LEFT JOIN btc_ten_minute_deliveries d "
-                "ON d.report_id=r.report_id ORDER BY r.scheduled_close_utc DESC, "
-                "r.generated_at_utc DESC LIMIT 1"
+                "ON d.report_id=r.report_id WHERE r.mode=? "
+                "ORDER BY r.scheduled_close_utc DESC, r.generated_at_utc DESC LIMIT 1",
+                (BTCTenMinuteMode.ORIGINAL_LIVE.value,),
             ).fetchone()
         fields = ("scheduled_close_utc", "status", "observed_at_utc", "detail", "report_id")
         latest_metrics = None

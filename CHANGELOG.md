@@ -16,10 +16,23 @@ The project uses four-part release versions for shipped milestones.
 - Add default-off strict OpenAI reporting narration with a single dispatch claim, dedicated
   daily/30-day allowances under shared spend governance, and deterministic fallback.
 
+### Fixed
+
+- Keep replay, revision and synthetic reports out of live latest/history/schedule state and refuse
+  explicit CLI publication as `ORIGINAL_LIVE`.
+- Evaluate every newly closed 15-minute boundary, distinguish developing from confirmed evidence,
+  and require directionally aligned corroboration for material transitions.
+- Use the configured Telegram destination with the transport's keyword contract, preserve provider
+  retry delays, and preflight expired narration without spending.
+- Converge concurrent identical generation with different observation clocks while retaining
+  immutable conflict rejection, and accept model explanations only when they exactly match the
+  deterministic explanation allow-list.
+
 ### Evidence and safety
 
-- Synthetic/fake-transport tests cover missing inputs, recovery versus confirmed break, concurrency,
-  authentication, budget refusal and provider failure without making paid calls or sending messages.
+- Synthetic/fake-transport tests cover missing inputs, all 15-minute boundaries, recovery versus
+  confirmed break, concurrency, live/replay isolation, authentication, budget refusal, provider
+  failure and Telegram retry semantics without making paid calls or sending messages.
 - External source licensing/access, live delivery, paid-model smoke and destination Windows service
   recovery remain unverified operational gates.
 

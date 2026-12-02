@@ -12,7 +12,8 @@ whether the 4–24h bias changed.
 Change classification is deterministic and versioned. A material directional transition requires
 two deduplicated evidence categories. Closed 15-minute support recovery remains developing; a
 confirmed break requires an eligible close plus aligned executed participation. Every report keeps
-field-level source/access/entitlement coverage, and unresolved ClosedCandle, BeforePump, Farside,
+field-level access/entitlement coverage with value windows, effective/receipt times and evidence
+references. Unresolved ClosedCandle, BeforePump, Farside,
 licensed publisher, BTC-news and release-calendar interfaces remain explicitly unavailable rather
 than inferred.
 
@@ -20,9 +21,12 @@ Authenticated 5m/10m dashboard views and additive 10m latest/history/status/aler
 Ten-minute Telegram is separately opt-in, with immutable payloads and receipt-unknown quarantine;
 the five-minute preference is not migrated or changed. Optional reporting-only OpenAI narration is
 off by default, uses a dedicated model and daily/30-day call allowance under the existing shared
-spend ledger, and falls back to the factual template on every failure. It cannot alter facts,
-authorize candidates or block publication. No provider request or real notification was made while
-implementing this slice. See the [contract and Windows runbook](docs/BTC_TEN_MINUTE_REPORT.md).
+spend ledger, and falls back to the factual template on every failure. Provider wording outside an
+exact deterministic explanation allow-list is rejected; a successful response is labeled as an
+OpenAI validated explanation and can only reference recorded events and classifications.
+Estimated and actual micro-USD cost remain distinct. It cannot alter facts, authorize candidates or
+block publication. No provider request or real notification was made while implementing this slice. See
+the [contract and Windows runbook](docs/BTC_TEN_MINUTE_REPORT.md).
 
 ## BTC five-minute assessment reports (2026-11-28)
 
