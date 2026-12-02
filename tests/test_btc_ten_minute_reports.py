@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import subprocess
@@ -24,7 +25,6 @@ from marketintel.btc_reports import (
     SourceProvenance,
     TelegramReceiptUnknown,
     TelegramTransientError,
-    split_telegram_sections,
 )
 from marketintel.btc_telegram import TelegramDeliveryPayload, TelegramPayloadType
 from marketintel.btc_ten_minute_reports import (
@@ -927,7 +927,7 @@ def test_pre_0011_database_upgrades_once_and_preserves_existing_reports(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_telegram_retry_is_byte_identical_and_multipart_ordered(tmp_path):
+async def test_telegram_sends_one_readable_assessment_and_retries_identical_bytes(tmp_path):
     settings = _settings(
         tmp_path,
         btc_ten_minute_telegram_enabled=True,
@@ -943,26 +943,25 @@ async def test_telegram_retry_is_byte_identical_and_multipart_ordered(tmp_path):
     report = BTCTenMinuteReportService(store, settings).generate(
         close, generated_at=close + timedelta(seconds=30)
     )
-    expected = split_telegram_sections(
-        report.sections,
-        maximum_length=512,
-        report_label="BTC 10-minute report",
-    )
-    assert len(expected) > 1
-    assert expected[0].startswith("BTC 10-minute report (1/")
-    assert "BTC 5-minute report" not in expected[0]
-    transport = _FakeTelegramTransport(
-        [TelegramTransientError("fixture retry"), *(f"receipt-{i}" for i in range(len(expected)))]
-    )
+    delivery = store.btc_ten_minute_report_delivery(report.report_id)
+    assert delivery["total_parts"] == 1
+    transport = _FakeTelegramTransport([TelegramTransientError("fixture retry"), "receipt-1"])
     worker = BTCTenMinuteTelegramWorker(store, settings, transport=transport)
-
     assert await worker.run_once(owner="fixture", now=close + timedelta(seconds=31))
     assert not await worker.run_once(owner="fixture", now=close + timedelta(seconds=32))
-    for second in range(33, 33 + len(expected)):
-        assert await worker.run_once(owner="fixture", now=close + timedelta(seconds=second))
-
-    sent = [call[2].content for call in transport.calls]
-    assert sent == [expected[0], *expected]
+    assert await worker.run_once(owner="fixture", now=close + timedelta(seconds=33))
+    assert not await worker.run_once(owner="fixture", now=close + timedelta(minutes=10))
+    first, retry = [call[2] for call in transport.calls]
+    assert first == retry
+    assert first.payload_type == TelegramPayloadType.RICH_BLOCKS_V1
+    assert report.current_original_id not in first.content
+    assert "micro-USD" not in first.content
+    assert "BTC assessment — 2 December 2026, 6:30 PM IST" in first.content
+    assert "$59,530.00" in first.content
+    blocks = json.loads(first.content)["blocks"]
+    assert blocks[0]["type"] == "heading"
+    assert any(b["type"] == "table" for b in blocks)
+    assert len(report.rendered_text) > settings.telegram_report_max_message_length
     assert store.btc_ten_minute_report_delivery(report.report_id)["status"] == "ACKNOWLEDGED"
 
 
@@ -1565,3 +1564,57 @@ async def test_missing_telegram_secret_leaves_queued_delivery_pending(tmp_path):
     ).run_once(owner="restart", now=close + timedelta(seconds=31))
     assert transport.calls == []
     assert store.btc_ten_minute_report_delivery(report.report_id)["status"] == "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_upgrade_skips_old_fragment_and_sends_next_slots_message(tmp_path):
+    settings = _settings(
+        tmp_path,
+        btc_ten_minute_telegram_enabled=True,
+        telegram_bot_token="fixture",
+        telegram_chat_id="fixture",
+    )
+    store = Store(settings.database_path)
+    close = datetime(2026, 12, 2, 16, 30, tzinfo=UTC)
+    store.set_btc_ten_minute_alerts_enabled(True, now=close - timedelta(minutes=1))
+    service = BTCTenMinuteReportService(store, settings)
+    _persist_original(store, _five_minute_report(close, report_id="a" * 64))
+    old = service.generate(close, generated_at=close + timedelta(seconds=30), _persist=False)
+    parts = tuple(
+        TelegramDeliveryPayload(
+            format_version="btc-10m-plain-v1",
+            payload_type=TelegramPayloadType.PLAIN_TEXT_V1,
+            content=part,
+        )
+        for part in ("legacy 1/2", "legacy 2/2")
+    )
+    store.persist_btc_ten_minute_report(
+        old, destination_id="telegram:fixture", payloads=parts, delivery_enabled=True
+    )
+    transport = _FakeTelegramTransport(["old-part-1", "new-report"])
+    worker = BTCTenMinuteTelegramWorker(store, settings, transport=transport)
+    await worker.run_once(owner="test", now=close + timedelta(seconds=31))
+
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE migration_id=?",
+            ("0012_btc_ten_minute_single_telegram",),
+        )
+    store = Store(settings.database_path)
+    old_delivery = store.btc_ten_minute_report_delivery(old.report_id)
+    assert old_delivery["status"] == "SUPPRESSED"
+    assert [p["status"] for p in old_delivery["parts"]] == ["ACKNOWLEDGED", "SUPPRESSED"]
+    assert old_delivery["parts"][0]["receipt_id"] == "old-part-1"
+
+    next_close = close + timedelta(minutes=10)
+    _persist_original(
+        store, _five_minute_report(next_close, report_id="b" * 64, slow_bias="BEARISH")
+    )
+    report = service.generate(next_close, generated_at=next_close + timedelta(seconds=30))
+    await worker.run_once(owner="test", now=next_close + timedelta(seconds=31))
+    assert len(transport.calls) == 2
+    payload = transport.calls[-1][2]
+    assert "10:10 PM IST" in payload.content
+    assert "Previous NEUTRAL → Current BEARISH" in payload.content
+    assert "legacy" not in payload.content
+    assert store.btc_ten_minute_report_delivery(report.report_id)["total_parts"] == 1

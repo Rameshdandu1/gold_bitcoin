@@ -229,6 +229,7 @@ class Store:
             )
             self._apply_btc_readable_telegram_migration(conn)
             self._apply_btc_ten_minute_report_migration(conn)
+            self._retire_multipart_ten_minute_deliveries(conn)
             self._backfill_candidate_revision_identities(conn)
 
     def _apply_phase3_migration(self, conn: sqlite3.Connection) -> None:
@@ -741,6 +742,30 @@ class Store:
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?, ?)",
             (migration_id, datetime.now(UTC).isoformat()),
+        )
+
+    def _retire_multipart_ten_minute_deliveries(self, conn: sqlite3.Connection) -> None:
+        """Retire unsent legacy fragments while preserving acknowledgments and live leases."""
+        migration = "0012_btc_ten_minute_single_telegram"
+        stamp = datetime.now(UTC).isoformat()
+        if not conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations VALUES (?, ?)", (migration, stamp)
+        ).rowcount:
+            return
+        reason = "Retired unsent multipart fragment on single-message upgrade"
+        conn.execute(
+            "UPDATE btc_ten_minute_delivery_parts SET status='SUPPRESSED', "
+            "updated_at_utc=?, last_error=? WHERE status IN ('PENDING','RETRY') "
+            "AND format_version='btc-10m-plain-v1' AND delivery_id IN "
+            "(SELECT delivery_id FROM btc_ten_minute_deliveries WHERE total_parts>1)",
+            (stamp, reason),
+        )
+        conn.execute(
+            "UPDATE btc_ten_minute_deliveries SET status='SUPPRESSED', "
+            "updated_at_utc=?, last_error=? WHERE status IN ('PENDING','RETRY') "
+            "AND delivery_id IN (SELECT delivery_id FROM btc_ten_minute_delivery_parts "
+            "WHERE status='SUPPRESSED' AND last_error=?)",
+            (stamp, reason, reason),
         )
 
     def append_raw_event(self, event: RawMarketEvent) -> bool:
