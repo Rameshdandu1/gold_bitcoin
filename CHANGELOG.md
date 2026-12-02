@@ -6,6 +6,8 @@ The project uses four-part release versions for shipped milestones.
 
 ## Unreleased
 
+## [0.6.5.0] - 2026-12-02
+
 ### Added
 
 - Add an independent immutable BTC ten-minute bias/structural-change worker over exact T−10/T−5/T
