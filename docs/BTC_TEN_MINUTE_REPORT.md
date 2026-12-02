@@ -96,9 +96,14 @@ BTC Reports has separate 5m and 10m views. These authenticated routes are additi
 - `GET|PUT /api/reports/btc/10m/alerts`
 
 Ten-minute Telegram preference is a separate, default-disabled migration row. Existing five-minute
-preferences are unchanged. Exact section-bounded payloads are persisted with the report, delivered
-in order, and retried byte-for-byte. Receipt-unknown remains terminal rather than risking a second
-message. Disabling 10m alerts suppresses its pending/retry leases without stopping either report
+preferences are unchanged. Each new report persists one native Telegram rich message. Its IST
+headline, horizon summary,
+market and comparison tables, interpretation, levels, news and expandable coverage appear in
+one chat bubble. The dashboard retains the detailed audit fields. The worker services delivery
+retries between closes using the original payload. On upgrade, queued parts of older multipart
+reports are suppressed; previously acknowledged parts and receipts remain in history. A definitive
+rich-format rejection records a failed delivery without sending a multipart alternative. A delivery with an
+unknown receipt remains terminal. Disabling 10m alerts suppresses its pending/retry leases without stopping either report
 worker.
 
 ## Windows commands

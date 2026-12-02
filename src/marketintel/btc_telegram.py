@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from marketintel.btc_reports import BTCFiveMinuteReport, ReportContextItem
+    from marketintel.btc_ten_minute_reports import BTCTenMinuteReport
 
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
@@ -225,7 +226,9 @@ def _available(report: BTCFiveMinuteReport, source: str) -> bool:
     return report.optional_coverage.get(source) == "AVAILABLE"
 
 
-def _news_items(report: BTCFiveMinuteReport) -> list[tuple[ReportContextItem, dict[str, str]]]:
+def _news_items(
+    report: BTCFiveMinuteReport, *, limit: int | None = 4
+) -> list[tuple[ReportContextItem, dict[str, str]]]:
     output: list[tuple[ReportContextItem, dict[str, str]]] = []
     for item in report.context_items:
         if item.source != "marketaux_news":
@@ -249,7 +252,7 @@ def _news_items(report: BTCFiveMinuteReport) -> list[tuple[ReportContextItem, di
                 },
             )
         )
-    return output[:4]
+    return output[:limit]
 
 
 def _posture_reason(report: BTCFiveMinuteReport) -> str:
@@ -821,3 +824,186 @@ def render_telegram_report(
         for part in _split_html_blocks(blocks, maximum_text_length)
     )
     return TelegramRenderedReport(primary=primary, fallback=fallback)
+
+
+def render_ten_minute_telegram(
+    assessment: BTCTenMinuteReport,
+    current: BTCFiveMinuteReport,
+    baseline: BTCFiveMinuteReport | None,
+    intermediate: BTCFiveMinuteReport | None,
+) -> TelegramDeliveryPayload:
+    """One native rich message for the scheduled original and its exact ten-minute baseline."""
+    prior = assessment.previous_published_slow_bias or "unavailable"
+    blocks = [
+        _heading(f"BTC assessment — {_long_ist(assessment.scheduled_close_utc)}", 1),
+        _paragraph(_bold(f"Previous {prior} → Current {assessment.slow_bias}")),
+        _paragraph("Forecast confidence: uncalibrated"),
+    ]
+    posture = assessment.posture.replace("_", " ")
+    assessment_lines = (
+        f"4–24-hour bias: {assessment.slow_bias}",
+        f"1–4-hour bias: {assessment.medium_bias}",
+        f"Posture: {posture}",
+    )
+    blocks.extend(_paragraph("• " + line) for line in assessment_lines)
+
+    data = current.indicators
+    readings = [
+        ("Delta BTCUSD close", _money(data.get("close"))),
+        (
+            "Delta 1h / 4h / 24h change",
+            " / ".join(
+                _signed(data.get(f"return_{window}_percent"), places=2, suffix="%")
+                for window in ("1h", "4h", "24h")
+            ),
+        ),
+        ("Delta 24h high / low", f"{_money(data.get('high_24h'))} / {_money(data.get('low_24h'))}"),
+        ("Delta 4h ATR", _money(data.get("atr_4h_14"))),
+        ("Delta 5m relative volume", _number(data.get("relative_volume_20"), suffix="×")),
+        ("Delta 5m net taker flow", _contracts(data.get("delta_net_taker_contracts_5m"))),
+    ]
+    for window in (500, 5000):
+        net = _contracts(data.get(f"delta_last_{window}_contracts"))
+        elapsed = _duration(data.get(f"delta_last_{window}_elapsed_seconds"))
+        readings.append((f"Delta last {window:,} trades · net flow", f"{net} over {elapsed}"))
+
+    ticker_labels = {
+        "rolling_24h_last_price": "spot price",
+        "rolling_24h_change_percent": "24h change",
+        "rolling_24h_quote_volume": "24h spot volume",
+        "rolling_24h_high": "24h high",
+        "rolling_24h_low": "24h low",
+    }
+    macro_rows = []
+    coverage: dict[str, set[str]] = {}
+    for row in assessment.source_coverage:
+        coverage.setdefault(row.provider, set()).add(row.evidence_state.lower().replace("_", " "))
+        if row.provider in {"Delta Exchange India", "Marketaux"} or row.value is None:
+            continue
+        if row.evidence_state not in {"FRESH", "CARRIED_FORWARD"}:
+            continue
+        metric = ticker_labels.get(row.metric, row.metric.replace("_", " "))
+        label = f"{row.provider} {row.instrument} · {metric}"
+        if row.effective_at_utc:
+            label += f" · {_short_ist(row.effective_at_utc)}"
+        if row.unit in {"USD per BTC", "USD/BTC", "USD"}:
+            value = _money(row.value)
+        elif row.unit in {"USDT per BTC", "USDT"}:
+            value = _money(row.value, "USDT")
+        elif row.unit in {"percent", "%"}:
+            value = _signed(row.value, places=4, suffix="%")
+        else:
+            value = f"{row.value} {row.unit}"
+        target = macro_rows if row.provider == "FRED" else readings
+        target.append((label, value))
+
+    blocks.extend(
+        [
+            _heading("Latest market data"),
+            _table("Market snapshot", ("Indicator", "Latest available"), readings),
+        ]
+    )
+    blocks.append(_heading("Changes in the last 10 minutes"))
+    if baseline is None:
+        blocks.append(_paragraph("Previous ten-minute baseline unavailable."))
+    else:
+        rows = [
+            ("4–24-hour bias", baseline.slow_bias, current.slow_bias),
+            ("1–4-hour bias", baseline.medium_bias, current.medium_bias),
+            ("5-minute bias", baseline.short_bias, current.short_bias),
+            *_comparison_rows(current, baseline),
+        ]
+        blocks.append(
+            _table(
+                "Since " + _short_ist(baseline.scheduled_close_utc),
+                ("Indicator", "Previous", "Current"),
+                rows,
+            )
+        )
+        old_close = _decimal(baseline.indicators.get("close"))
+        new_close = _decimal(current.indicators.get("close"))
+        if new_close is not None and old_close is not None:
+            move = _signed(str(new_close - old_close), places=2, suffix=" USD/BTC")
+            blocks.append(_paragraph(f"Delta price change: {move}."))
+        if intermediate:
+            blocks.append(_paragraph(f"Halfway through the interval: {intermediate.short_bias}."))
+        else:
+            blocks.append(_paragraph("Intermediate five-minute observation unavailable."))
+
+    blocks.append(_heading("Market interpretation"))
+    # Distinguish newly available readings from a comparable change in direction.
+    # The immutable audit retains the rule engine's original classification.
+    if assessment.events:
+        for event in assessment.events:
+            if (
+                baseline is not None
+                and event.event_type == "STRUCTURE_RULE_TRANSITION"
+                and {"4h": baseline.slow_bias, "1h": baseline.medium_bias}.get(event.timeframe)
+                == "UNAVAILABLE"
+            ):
+                blocks.append(
+                    _paragraph(
+                        f"The {event.timeframe} reading is available again: {event.direction}. "
+                        "The previous reading was unavailable."
+                    )
+                )
+            else:
+                blocks.append(_paragraph(event.detail))
+    else:
+        blocks.append(_paragraph(assessment.what_changed))
+    if baseline and baseline.slow_bias != "UNAVAILABLE" and assessment.events:
+        blocks.append(_paragraph(assessment.broader_bias_answer))
+    if assessment.narration.interpretation:
+        blocks.append(_paragraph(assessment.narration.interpretation))
+
+    blocks.append(_heading("Key monitoring levels"))
+    levels = [
+        (label, _money(current.levels.get(key)))
+        for key, label in (
+            ("session_open", "Session open"),
+            ("session_high", "Session high"),
+            ("session_low", "Session low"),
+            ("swing_high_20", "20-bar swing high"),
+            ("swing_low_20", "20-bar swing low"),
+        )
+    ]
+    blocks.append(_table("Delta BTCUSD", ("Level", "Price"), levels))
+    blocks.append(_paragraph(_reassessment_trigger(current)))
+    blocks.append(_heading("Macro, ETF flows and news"))
+    if macro_rows:
+        blocks.append(_table("Macro observations", ("Series", "Reading"), macro_rows))
+    else:
+        blocks.append(_paragraph("Macro readings unavailable."))
+    blocks.append(_paragraph("Verified ETF flows unavailable."))
+    news = _news_items(current, limit=None)
+    for item, story in news:
+        title = _url(story["title"], story["url"]) if story["url"] else story["title"]
+        blocks.append(
+            _paragraph([title, f" — {story['source']}, {_short_ist(item.effective_at_utc)}"])
+        )
+    if not news:
+        blocks.append(_paragraph("Verified news unavailable for this report."))
+
+    details = [
+        _paragraph(f"{provider}: {', '.join(sorted(states))}.")
+        for provider, states in sorted(coverage.items())
+    ]
+    details.extend(_paragraph(note) for note in assessment.limitations)
+    if details:
+        blocks.append(
+            {
+                "type": "details",
+                "summary": "Sources and limitations",
+                "blocks": details,
+            }
+        )
+    return TelegramDeliveryPayload(
+        format_version="btc-10m-rich-v1",
+        payload_type=TelegramPayloadType.RICH_BLOCKS_V1,
+        content=json.dumps(
+            {"blocks": blocks, "skip_entity_detection": True},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )

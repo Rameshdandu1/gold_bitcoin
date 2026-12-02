@@ -35,9 +35,12 @@ from marketintel.btc_reports import (
     TelegramFormatRejected,
     TelegramReceiptUnknown,
     TelegramTransientError,
-    split_telegram_sections,
 )
-from marketintel.btc_telegram import TelegramDeliveryPayload, TelegramPayloadType
+from marketintel.btc_telegram import (
+    TelegramDeliveryPayload,
+    TelegramPayloadType,
+    render_ten_minute_telegram,
+)
 from marketintel.config import Settings
 from marketintel.review import TokenUsage
 
@@ -1972,19 +1975,6 @@ class BTCTenMinuteReportService:
             sections=sections,
             rendered_text="\n\n".join(sections),
         )
-        parts = split_telegram_sections(
-            report.sections,
-            maximum_length=self.settings.telegram_report_max_message_length,
-            report_label="BTC 10-minute report",
-        )
-        payloads = tuple(
-            TelegramDeliveryPayload(
-                format_version="btc-10m-plain-v1",
-                payload_type=TelegramPayloadType.PLAIN_TEXT_V1,
-                content=part,
-            )
-            for part in parts
-        )
         destination = (
             f"telegram:{self.settings.telegram_chat_id}"
             if self.settings.telegram_chat_id
@@ -1995,7 +1985,7 @@ class BTCTenMinuteReportService:
         return self.store.persist_btc_ten_minute_report(
             report,
             destination_id=destination,
-            payloads=payloads,
+            payloads=(render_ten_minute_telegram(report, current, baseline, intermediate),),
             delivery_enabled=(
                 self.settings.btc_ten_minute_telegram_enabled
                 and bool(self.settings.telegram_bot_token.get_secret_value())
@@ -2192,7 +2182,11 @@ class BTCTenMinuteTelegramWorker:
                 now=current,
                 error=type(exc).__name__,
             )
-        except (TelegramTransientError, TelegramFormatRejected) as exc:
+        except TelegramFormatRejected as exc:
+            self.store.finish_btc_ten_minute_report_part(
+                part, status="FAILED", now=current, error=str(exc)
+            )
+        except TelegramTransientError as exc:
             attempts = int(part["attempts"]) + 1
             self.store.finish_btc_ten_minute_report_part(
                 part,
@@ -2330,7 +2324,12 @@ class BTCTenMinuteScheduler:
             next_close = aligned_ten_minute_slot(
                 now, wait_seconds=self.settings.btc_ten_minute_wait_seconds
             ) + timedelta(minutes=10, seconds=self.settings.btc_ten_minute_wait_seconds)
-            await asyncio.sleep(max((next_close - now).total_seconds(), 0.25))
+            # Service eligible retries between closes so they do not consume the next
+            # report's only delivery opportunity. The market schedule stays clock-aligned.
+            while (remaining := (next_close - self.clock()).total_seconds()) > 0:
+                await asyncio.sleep(min(remaining, 5))
+                if self.settings.btc_ten_minute_reports_enabled and self.clock() < next_close:
+                    await self.delivery_worker.run_once(owner=owner, now=self.clock())
 
 
 def _fixture_five_minute_original(
