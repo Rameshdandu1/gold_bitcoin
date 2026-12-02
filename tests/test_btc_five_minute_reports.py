@@ -153,6 +153,8 @@ def test_binance_complete_equal_length_flow_windows_and_point_in_time_cutoff(tmp
     metrics = {item.metric: item for item in observations}
     assert metrics["spot_net_taker_quote_flow_5m"].value == "2000000"
     assert metrics["spot_net_taker_quote_flow_1h"].value == "24000000"
+    assert metrics["spot_taker_buy_quote_ratio_5m"].value == "0.6"
+    assert metrics["spot_taker_buy_quote_ratio_1h"].value == "0.6"
     assert "spot_net_taker_quote_flow_24h" not in metrics
     assert metrics["spot_net_taker_quote_flow_1h"].coverage == "12/12 complete 5m klines"
 

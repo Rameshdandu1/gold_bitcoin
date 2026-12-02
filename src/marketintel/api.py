@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictBool
 
+from marketintel.btc_ten_minute_reports import aligned_ten_minute_slot
 from marketintel.config import Settings
 from marketintel.detectors import describe_engines
 from marketintel.operator_market import operator_candles, operator_overview, operator_settings
@@ -163,6 +164,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                 "0007_operator_observability",
                 "0008_btc_five_minute_reports",
                 "0010_btc_readable_telegram_delivery",
+                "0011_btc_ten_minute_bias_reports",
             }.issubset(store.migration_ids()),
             "operator_authentication": (
                 not settings.operator_auth_enabled
@@ -198,6 +200,26 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                     and settings.telegram_chat_id
                 )
             ),
+            "ten_minute_report_configuration": (
+                not settings.btc_ten_minute_telegram_enabled
+                or bool(
+                    settings.btc_ten_minute_reports_enabled
+                    and settings.telegram_bot_token.get_secret_value()
+                    and settings.telegram_chat_id
+                )
+            ),
+            "ten_minute_narration_configuration": (
+                not settings.btc_ten_minute_narration_enabled
+                or bool(
+                    settings.openai_api_key
+                    and settings.btc_ten_minute_openai_model
+                    and settings.openai_input_microusd_per_million_tokens is not None
+                    and settings.openai_output_microusd_per_million_tokens is not None
+                    and settings.btc_ten_minute_narration_call_limit_per_day > 0
+                    and settings.btc_ten_minute_narration_call_limit_30_days > 0
+                    and settings.ai_total_cost_limit_microusd_per_day > 0
+                )
+            ),
             "worker_heartbeat": not settings.live_ingestion_enabled or worker_current,
             "required_market_sources": not settings.live_ingestion_enabled
             or required_market_sources,
@@ -221,6 +243,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
                 "alerts_enabled": settings.alerts_enabled,
                 "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
                 "telegram_reports_enabled": settings.telegram_reports_enabled,
+                "btc_ten_minute_reports_enabled": settings.btc_ten_minute_reports_enabled,
+                "btc_ten_minute_telegram_enabled": settings.btc_ten_minute_telegram_enabled,
+                "btc_ten_minute_narration_enabled": settings.btc_ten_minute_narration_enabled,
                 "queue": queue,
                 "budget": budget,
             },
@@ -236,6 +261,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
             "alerts_enabled": settings.alerts_enabled,
             "btc_five_minute_reports_enabled": settings.btc_five_minute_reports_enabled,
             "telegram_reports_enabled": settings.telegram_reports_enabled,
+            "btc_ten_minute_reports_enabled": settings.btc_ten_minute_reports_enabled,
+            "btc_ten_minute_telegram_enabled": settings.btc_ten_minute_telegram_enabled,
+            "btc_ten_minute_narration_enabled": settings.btc_ten_minute_narration_enabled,
             "paper_collection_enabled": settings.paper_collection_enabled,
             "trading_enabled": False,
             "services": store.get_status(),
@@ -277,6 +305,47 @@ def create_app(settings: Settings | None = None, store: Store | None = None) -> 
     @app.put("/api/reports/btc/alerts")
     def set_btc_alert_control(control: BTCAlertControlRequest) -> dict:
         return store.set_btc_alerts_enabled(control.enabled, now=datetime.now(UTC))
+
+    @app.get("/api/reports/btc/10m/alerts")
+    def btc_ten_minute_alert_control() -> dict:
+        return store.btc_ten_minute_alert_control()
+
+    @app.put("/api/reports/btc/10m/alerts")
+    def set_btc_ten_minute_alert_control(control: BTCAlertControlRequest) -> dict:
+        return store.set_btc_ten_minute_alerts_enabled(control.enabled, now=datetime.now(UTC))
+
+    @app.get("/api/reports/btc/10m/latest")
+    def latest_btc_ten_minute_report() -> dict:
+        report = store.latest_btc_ten_minute_report()
+        if report is None:
+            raise HTTPException(status_code=404, detail="No BTC ten-minute report is available")
+        return report.model_dump(mode="json")
+
+    @app.get("/api/reports/btc/10m/history")
+    def btc_ten_minute_report_history(limit: int = 100, offset: int = 0) -> list[dict]:
+        if not 1 <= limit <= 500 or offset < 0:
+            raise HTTPException(status_code=422, detail="limit/offset outside the bounded range")
+        return [
+            report.model_dump(mode="json")
+            for report in store.btc_ten_minute_report_history(limit=limit, offset=offset)
+        ]
+
+    @app.get("/api/reports/btc/10m/status")
+    def btc_ten_minute_report_status(limit: int = 100) -> dict:
+        if not 1 <= limit <= 500:
+            raise HTTPException(status_code=422, detail="limit outside the bounded range")
+        status = store.btc_ten_minute_report_status(limit=limit)
+        status["last_expected_slot_utc"] = aligned_ten_minute_slot(
+            datetime.now(UTC), wait_seconds=settings.btc_ten_minute_wait_seconds
+        ).isoformat()
+        return status
+
+    @app.get("/api/reports/btc/10m/{report_id}/delivery")
+    def btc_ten_minute_report_delivery(report_id: str) -> dict:
+        delivery = store.btc_ten_minute_report_delivery(report_id)
+        if delivery is None:
+            raise HTTPException(status_code=404, detail="BTC ten-minute delivery was not found")
+        return delivery
 
     @app.get("/api/reports/btc/latest")
     def latest_btc_report() -> dict:

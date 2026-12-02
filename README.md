@@ -1,5 +1,33 @@
 # Dual AI Market Intelligence — Gold + Bitcoin
 
+## BTC ten-minute bias reports (2026-12-02)
+
+An additive, independently runnable BTC publisher now reads the committed five-minute originals at
+T−10, T−5 and T and records one immutable ten-minute bias/structural-change report. It separately
+links the previous ten-minute publication, distinguishes missing baseline/intermediate/current
+inputs, never reconstructs a missed live slot, and leaves the market worker and five-minute
+publisher unchanged. Its top section answers what changed, which closed timeframe confirmed it and
+whether the 4–24h bias changed.
+
+Change classification is deterministic and versioned. A material directional transition requires
+two deduplicated evidence categories. Closed 15-minute support recovery remains developing; a
+confirmed break requires an eligible close plus aligned executed participation. Every report keeps
+field-level access/entitlement coverage with value windows, effective/receipt times and evidence
+references. Unresolved ClosedCandle, BeforePump, Farside,
+licensed publisher, BTC-news and release-calendar interfaces remain explicitly unavailable rather
+than inferred.
+
+Authenticated 5m/10m dashboard views and additive 10m latest/history/status/alert APIs are included.
+Ten-minute Telegram is separately opt-in, with immutable payloads and receipt-unknown quarantine;
+the five-minute preference is not migrated or changed. Optional reporting-only OpenAI narration is
+off by default, uses a dedicated model and daily/30-day call allowance under the existing shared
+spend ledger, and falls back to the factual template on every failure. Provider wording outside an
+exact deterministic explanation allow-list is rejected; a successful response is labeled as an
+OpenAI validated explanation and can only reference recorded events and classifications.
+Estimated and actual micro-USD cost remain distinct. It cannot alter facts, authorize candidates or
+block publication. No provider request or real notification was made while implementing this slice. See
+the [contract and Windows runbook](docs/BTC_TEN_MINUTE_REPORT.md).
+
 ## BTC five-minute assessment reports (2026-11-28)
 
 The application now has a separate, deterministic BTC observation publisher. It records one

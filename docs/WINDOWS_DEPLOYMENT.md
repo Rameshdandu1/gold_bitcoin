@@ -250,7 +250,35 @@ ambiguous Telegram response remains `RECEIPT_UNKNOWN`; reconcile the authorized 
 manual retry. See [BTC_FIVE_MINUTE_REPORT.md](BTC_FIVE_MINUTE_REPORT.md) for exact variables and
 authenticated checks.
 
-## 8. Operational acceptance still required
+## 8. BTC ten-minute bias report worker
+
+This is a sixth independent process. It reads the five-minute originals from the same database and
+must never own a market feed. Start dashboard/history-only operation first:
+
+```powershell
+$env:BTC_TEN_MINUTE_REPORTS_ENABLED = "true"
+$env:BTC_TEN_MINUTE_TELEGRAM_ENABLED = "false"
+$env:BTC_TEN_MINUTE_NARRATION_ENABLED = "false"
+.\.venv\Scripts\python.exe -m marketintel.btc_ten_minute_reports --fixture-preview
+.\.venv\Scripts\python.exe -m marketintel.btc_ten_minute_reports
+```
+
+The Task Scheduler action uses the same restricted identity, start directory and protected `.env`:
+
+```text
+Program: C:\MarketIntel\.venv\Scripts\python.exe
+Arguments: -m marketintel.btc_ten_minute_reports
+Start in: C:\MarketIntel
+```
+
+Stop only this task and verify the market and five-minute workers continue. After the bounded
+deadline, `/api/reports/btc/10m/status` must record a missing current original as `MISSED`; it must
+not deliver a reconstructed slot. Enable 10m Telegram or narration only in separate authorized
+checks after reviewing their dedicated flags and spend limits. The rollback is to set
+`BTC_TEN_MINUTE_REPORTS_ENABLED=false` and stop this task; additive audit tables are retained. See
+[BTC_TEN_MINUTE_REPORT.md](BTC_TEN_MINUTE_REPORT.md).
+
+## 9. Operational acceptance still required
 
 - Verify Delta symbols/units and perform an extended reconnect, gap, clock-drift and storage-rate
   soak; SQLite capacity is intentionally not claimed.

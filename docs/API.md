@@ -69,3 +69,22 @@ All routes below use the existing single-operator authentication middleware:
   counts, queue depth, latest generation lag and acknowledged latency when available.
 
 Reports are observations, not candidates, trade confirmations or orders.
+
+## BTC ten-minute report reads
+
+The additive authenticated routes preserve all five-minute defaults:
+
+- `GET /api/reports/btc/10m/latest` returns the latest immutable derived report or `404`.
+- `GET /api/reports/btc/10m/history?limit=100&offset=0` returns bounded newest-first history.
+- `GET /api/reports/btc/10m/status?limit=100` returns separate slot/delivery counts, upstream
+  baseline/intermediate gaps, the last expected slot/current original, narration provenance and
+  generation lag.
+- `GET /api/reports/btc/10m/{report_id}/delivery` returns durable delivery and part metadata without
+  exposing the persisted message text.
+- `GET /api/reports/btc/10m/alerts` reads the independent opt-in preference.
+- `PUT /api/reports/btc/10m/alerts` accepts `{"enabled": true|false}` and never changes the
+  five-minute preference.
+
+Model text, when present, is an untrusted validated explanation over stored event IDs. Deterministic
+biases, events, prices and levels remain server-rendered facts. No endpoint enables external flags,
+makes a provider call or exposes a key.

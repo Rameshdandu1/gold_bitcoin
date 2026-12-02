@@ -1,5 +1,45 @@
 # DESIGN.md — Dual AI Market Intelligence Architecture
 
+## 2026-12-02 BTC ten-minute derived publication architecture
+
+`marketintel.btc_ten_minute_reports` is a separate process and owns no market-data feed. At each
+UTC ten-minute boundary plus a bounded wait, it requires the immutable `ORIGINAL_LIVE` five-minute
+report at T, compares only with the exact original at T−10 and uses T−5 only to describe the path.
+The preceding ten-minute publication is a separate reference. Missing T becomes a durable missed
+slot; replay, revision and synthetic modes cannot enter live delivery. The existing worker remains
+the only Delta owner and the five-minute publisher remains authoritative for its original facts.
+
+Migration `0011_btc_ten_minute_bias_reports` adds append-only reports, separate slots, a dedicated
+Telegram outbox/control row and one narration-dispatch claim per slot. The report and ordered exact
+payloads commit atomically. Ten-minute stop/start suppresses only its own leases; the five-minute
+preference is untouched. Receipt-unknown remains terminal. API routes and the 5m/10m operator view
+are authenticated under the existing boundary.
+
+Rules version `btc-10m-bias-v2` compares like horizons and emits immutable, candle-bound event IDs.
+Interval states are unchanged, developing, confirmed named-timeframe structure change and material
+bias transition. The last state requires at least two independent, deduplicated categories. A
+closed 15-minute level break requires aligned executed participation and RVOL ≥ 1.1; a wick/touch
+recovery is developing and cannot become an hourly or four-hour transition. Earlier pivots and
+reports are never rewritten. Because ten- and fifteen-minute clocks do not always coincide, each
+report evaluates the newest 15-minute close that became eligible after T−10; this covers :15 and
+:45 closes at the following :20 and :50 publication without replaying an older close.
+
+Optional OpenAI narration is an explicit reporting-only exception to material-change candidate
+review. It is disabled by default, has a dedicated configured model and purpose allowances capped
+at 144/day and 4,320/30 days, and also consumes the shared durable spend ledger. A single immutable
+dispatch claim prevents concurrent payment. The model has no tools and may reference only supplied
+event IDs; semantic validation rejects changed bias, timeframe or broader-effect facts.
+Every explanation field must exactly match a deterministic allow-listed statement; any new model
+wording, number, source, URL or claim fails closed. Every failure selects the deterministic report and cannot delay
+or alter the evidence cutoff. Candidate GPT/Claude authorization remains independent.
+
+Provider coverage is field-level. Each value preserves its instrument, unit, measurement window,
+effective/receipt times, evidence reference, source URL and fresh/carried/stale/unavailable state.
+Existing Binance, Coinbase, CoinGlass, Alternative.me, FRED and Marketaux facts are reused when
+present. ClosedCandle, BeforePump, Farside, licensed
+publishers, BTC-news sites and release-calendar targets remain unavailable until endpoint,
+entitlement, machine-use and display rights are verified. Unavailability is not a verified absence.
+
 ## 2026-11-28 BTC five-minute publication architecture
 
 ### 2026-11-29 hourly evidence and quality correction

@@ -158,6 +158,8 @@ def parse_binance_spot_klines(
         if not contiguous:
             continue
         start, end = window[0][0], window[-1][1]
+        total_quote = sum((item[3] for item in window), Decimal("0"))
+        taker_buy_quote = sum((item[4] for item in window), Decimal("0"))
         output.extend(
             (
                 observation(
@@ -180,7 +182,7 @@ def parse_binance_spot_klines(
                     venue=venue,
                     instrument=instrument,
                     metric=f"{metric_prefix}_quote_volume_{label}",
-                    value=sum((item[3] for item in window), Decimal("0")),
+                    value=total_quote,
                     unit="USDT",
                     effective_at=end,
                     observed_at=end,
@@ -189,6 +191,22 @@ def parse_binance_spot_klines(
                     window_end=end,
                     coverage=f"{count}/{count} complete 5m klines",
                     source_url="https://data-api.binance.vision/api/v3/klines",
+                ),
+                observation(
+                    source=source,
+                    venue=venue,
+                    instrument=instrument,
+                    metric=f"{metric_prefix}_taker_buy_quote_ratio_{label}",
+                    value=(taker_buy_quote / total_quote if total_quote else "unavailable"),
+                    unit="ratio",
+                    effective_at=end,
+                    observed_at=end,
+                    received_at=received_at,
+                    window_start=start,
+                    window_end=end,
+                    coverage=f"{count}/{count} complete 5m klines",
+                    source_url="https://data-api.binance.vision/api/v3/klines",
+                    freshness=("FRESH" if total_quote else "UNAVAILABLE"),
                 ),
             )
         )
@@ -354,6 +372,7 @@ class BTCContextCollector:
                 ("rolling_24h_low", "lowPrice", "USDT per BTC"),
                 ("rolling_24h_quote_volume", "quoteVolume", "USDT"),
                 ("rolling_24h_last_price", "lastPrice", "USDT per BTC"),
+                ("rolling_24h_change_percent", "priceChangePercent", "percent"),
             ):
                 output.append(
                     observation(
@@ -439,6 +458,22 @@ class BTCContextCollector:
                     source_url=base + "/fapi/v1/premiumIndex",
                 )
             )
+            if premium_row.get("markPrice") is not None:
+                output.append(
+                    observation(
+                        source="binance_usdm_premium_index",
+                        venue="Binance USD-M perpetual",
+                        instrument="BTCUSDT perpetual",
+                        metric="mark_price",
+                        value=_decimal(premium_row.get("markPrice"), "mark price"),
+                        unit="USDT per BTC",
+                        effective_at=premium_time,
+                        observed_at=premium_time,
+                        received_at=received,
+                        coverage="Point-in-time venue mark; distinct from last trade",
+                        source_url=base + "/fapi/v1/premiumIndex",
+                    )
+                )
         settled_rows = settled.json()
         if isinstance(settled_rows, list) and settled_rows:
             latest = settled_rows[-1]

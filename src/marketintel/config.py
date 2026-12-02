@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     paper_collection_enabled: bool = False
     btc_five_minute_reports_enabled: bool = False
     telegram_reports_enabled: bool = False
+    btc_ten_minute_reports_enabled: bool = False
+    btc_ten_minute_telegram_enabled: bool = False
+    btc_ten_minute_narration_enabled: bool = False
 
     delta_rest_url: str = "https://api.india.delta.exchange"
     delta_ws_url: str = "wss://public-socket.india.delta.exchange"
@@ -69,6 +72,12 @@ class Settings(BaseSettings):
     alert_max_attempts: int = Field(default=3, ge=1, le=10)
     alert_lease_seconds: int = Field(default=30, ge=5, le=300)
     btc_report_grace_seconds: int = Field(default=5, ge=0, le=60)
+    btc_ten_minute_wait_seconds: int = Field(default=30, ge=5, le=120)
+    btc_ten_minute_narration_deadline_seconds: int = Field(default=20, ge=2, le=60)
+    btc_ten_minute_narration_call_limit_per_day: int = Field(default=0, ge=0, le=144)
+    btc_ten_minute_narration_call_limit_30_days: int = Field(default=0, ge=0, le=4320)
+    btc_ten_minute_narration_max_output_tokens: int = Field(default=300, ge=64, le=1000)
+    btc_ten_minute_openai_model: str = ""
     btc_hourly_lookback_days: int = Field(default=12, ge=9, le=90)
     btc_hourly_retry_attempts: int = Field(default=3, ge=1, le=8)
     btc_hourly_retry_base_seconds: float = Field(default=1, ge=0.1, le=60)
